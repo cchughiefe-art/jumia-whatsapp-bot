@@ -1,0 +1,79 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+
+export class ApiError extends Error {
+  constructor(status, requestId) { super(`Jumia API returned HTTP ${status}${requestId ? ' (request '+requestId+')' : ''}`); this.status = status; }
+}
+export const apiDate = date => new Date(date).toISOString().slice(0, 19).replace('T', ' ');
+
+export class Jumia {
+  constructor(config, store, fetcher = fetch) { this.c = config; this.store = store; this.fetch = fetcher; this.queue = Promise.resolve(); this.lastRequest = 0; }
+  async limited(fn) {
+    const next = this.queue.catch(() => {}).then(async () => {
+      await sleep(Math.max(0, 350 - (Date.now() - this.lastRequest)));
+      this.lastRequest = Date.now();
+      return fn();
+    });
+    this.queue = next.catch(() => {}); return next;
+  }
+  async token(force = false) {
+    const saved = this.store.get('oauth');
+    if (!force && saved?.expiresAt > Date.now() + 60000) return saved.access_token;
+    if (this.refreshing) return this.refreshing;
+    this.refreshing = (async () => {
+      const form = new URLSearchParams({ client_id: this.c.clientId, grant_type: 'refresh_token', refresh_token: saved?.refresh_token || this.c.refreshToken });
+      if (!form.get('refresh_token')) throw new Error('JUMIA_REFRESH_TOKEN is required for initial authorization');
+      if (this.c.clientSecret) form.set('client_secret', this.c.clientSecret);
+      const response = await this.limited(() => this.fetch('https://vendor-api.jumia.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(20000), redirect: 'error' }));
+      if (!response.ok) throw new ApiError(response.status);
+      const data = await response.json();
+      if (!data.access_token || !data.refresh_token || !(Number(data.expires_in) > 0)) throw new Error('Unexpected OAuth response; no token persisted');
+      // Persist the rotated refresh token before using the new access token.
+      this.store.set('oauth', { access_token: data.access_token, refresh_token: data.refresh_token, expiresAt: Date.now() + Number(data.expires_in) * 1000 });
+      return data.access_token;
+    })();
+    try { return await this.refreshing; } finally { this.refreshing = null; }
+  }
+  async request(path, { method = 'GET', query = {}, body } = {}) {
+    if (!/^\/(orders(?:\/items|\/shipment-providers)?|shops|catalog\/(?:products|stock)|feeds\/(?:[a-zA-Z0-9-]+|products\/(?:stock|price|status)))$/.test(path)) throw new Error('Endpoint not allowlisted');
+    const url = new URL(path, 'https://vendor-api.jumia.com');
+    for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== '') url.searchParams.set(k, v);
+    let token = await this.token();
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const r = await this.limited(() => this.fetch(url, { method, headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000), redirect: 'error' }));
+      if (r.status === 401 && attempt === 0) { token = await this.token(true); continue; }
+      if (method === 'GET' && (r.status === 429 || r.status >= 500) && attempt < 3) {
+        const retry = r.headers.get('retry-after');
+        const ms = retry ? (Number.isFinite(Number(retry)) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : 1000 * 2 ** attempt;
+        await sleep(Math.max(500, Math.min(60000, ms || 1000))); continue;
+      }
+      if (!r.ok) throw new ApiError(r.status, r.headers.get('x-request-id'));
+      return r.status === 204 ? {} : r.json();
+    }
+    throw new Error('Jumia request exhausted retries');
+  }
+  async *pages(path, query, field) {
+    let token; const tokens = new Set();
+    do {
+      const page = await this.request(path, { query: { ...query, token } });
+      if (!Array.isArray(page[field])) throw new Error(`Unexpected ${field} response`);
+      yield page[field]; token = page.nextToken;
+      if (token && tokens.has(token)) throw new Error('Repeated pagination token; stopping incomplete scan');
+      if (token) tokens.add(token);
+    } while (token);
+  }
+  orders(query = {}) { return this.pages('/orders', { country: this.c.country, shopId: this.c.shopId, ...query }, 'orders'); }
+  products(query = {}) { return this.pages('/catalog/products', { shopId: this.c.shopId, size: 100, ...query }, 'products'); }
+  async items(id) { return this.request('/orders/items', { query: { orderId: id, shopId: this.c.shopId } }); }
+  async variation(sku) {
+    const matches = [];
+    for await (const page of this.products({ sellerSku: sku })) for (const product of page) for (const variation of product.variations || []) if (variation.sellerSku === sku) matches.push({ product, variation });
+    if (matches.length !== 1) throw new Error('SKU must match exactly one variation in the configured shop');
+    return matches[0];
+  }
+  async feed(type, payload) {
+    const result = await this.request(`/feeds/products/${type}`, { method: 'POST', body: { products: [payload] } });
+    if (!result.feedId) throw new Error('No feedId returned. Check Vendor Center before retrying the write.');
+    return result.feedId;
+  }
+  feedStatus(id) { return this.request('/feeds/' + id); }
+}

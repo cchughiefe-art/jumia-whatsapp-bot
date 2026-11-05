@@ -1,2 +1,81 @@
-# jumia-whatsapp-bot
-WhatsApp store controls and durable order alerts for Jumia Vendor Center, using documented OAuth and feed APIs.
+# Jumia WhatsApp Bot
+
+Private store assistant for Glorious Emporium. Reads Jumia orders and product details, sends order/status alerts to the owner's WhatsApp, and submits confirmed stock, price and listing-status feeds using Jumia's documented Vendor API.
+
+## Status
+
+Implementation with automated tests. Live Jumia authorization, WhatsApp pairing and an always-on host are required before use; this repository alone does not run a service. No live orders or products were changed during development. Baileys provides an unofficial linked-device WhatsApp connection, not Meta's official Cloud API. Use a dedicated number if possible.
+
+Order alerts poll every 30 seconds by default, plus request/delivery time. Jumia's referenced documentation does not establish an order webhook, so instantaneous delivery is not promised. On first startup, orders updated within the last seven days are reported; subsequent scans use a persisted cursor with overlap. An outage longer than 89 days requires manual reconciliation. Offline alerts remain queued. Delivery is at least once: a crash after WhatsApp accepts a message but before acknowledgement can cause a duplicate.
+
+## Setup (Node.js 24)
+
+```sh
+npm ci
+cp .env.example .env
+npm run keygen
+```
+
+Put the generated key in `DATA_KEY` in `.env`. Set `OWNER_PHONE` to your international number, digits only (e.g. `234...`). Set `PAIRING_PHONE` to the WhatsApp account being linked, or leave it empty to scan a terminal QR. The owner and linked account can be the same: use your self-chat. With a dedicated bot number, message that number from the owner account.
+
+In Jumia Vendor Center, open Settings → Manage Applications, create/select your own API application, and generate its refresh token. Enter its client ID, client secret when applicable, and initial refresh token in `.env`. Use only the official Vendor Center interface. Never commit credentials or send them through chat. Set the shop ID when your application can access multiple shops. Defaults target Nigeria (`NG`, `jumia-ng`). The application must have permissions for the endpoints it uses.
+
+```sh
+npm run check
+npm test
+npm start
+```
+
+Link via WhatsApp → Linked devices → Link a device → Link with phone number, using the pairing code printed locally. Alternatively scan the terminal QR. Send `!j help` from the configured owner. For a LID-only WhatsApp address without a protocol PN alternate, configure the owner's verified numeric `OWNER_LID`; never infer it from a display name.
+
+Tokens rotate automatically and are stored encrypted. Keep the `data` directory and `DATA_KEY` together in secure backups; losing the key loses the session. Do not reuse the initial refresh token in another running integration because Jumia rotation invalidates previous tokens. Run one process per database. Do not copy the same WhatsApp session across simultaneous instances.
+
+## Commands
+
+| Command | Result |
+| --- | --- |
+| `!j help` | Command list |
+| `!j health` | Order polling and queued-alert status |
+| `!j orders [STATUS]` | Up to ten orders created in the past seven days |
+| `!j items ORDER_UUID` | Item names, SKU, status and prices; no buyer contact information |
+| `!j product SELLER_SKU` | Exact variation identity, QC, status and offer |
+| `!j stock SELLER_SKU 10` | Stage quantity update |
+| `!j deactivate SELLER_SKU` | Stage country listing deactivation |
+| `!j activate SELLER_SKU` | Stage activation only if explicitly enabled |
+| `!j price SELLER_SKU 8.50 USD` | Stage global USD price only if explicitly enabled |
+| `!j confirm CODE` | Submit the staged action once, within two minutes |
+| `!j feed FEED_UUID` | Check asynchronous processing and errors |
+| `!j sync` | Scan order changes immediately |
+
+Exact SKUs with no spaces are required. Write commands recheck country QC approval at confirmation. Pending-QC listings remain blocked. **Activation is disabled by default**, preserving the inactive-catalog requirement. **Price writes are disabled by default:** the documented product feed uses USD, not naira. Do not enter Nigerian selling prices as USD. Review [the API contract](docs/API-CONTRACT.md) before enabling price changes. Existing sale offers can be affected.
+
+Submitting a feed is not completion. The bot tracks its result and reports failures, including partial failures. An ambiguous POST timeout is not retried automatically; inspect Vendor Center/feed history before issuing another write. Cancellation, packing, shipping, images and variant-name edits are outside the current command set.
+
+## Hosting
+
+Use an always-on Node 24 host with persistent disk and outbound HTTPS/WebSocket access. Sleeping web hosts cannot provide continuous order alerts. Docker is included:
+
+```sh
+docker compose up --build -d
+docker compose logs -f bot
+```
+
+The first logs contain the local pairing code/QR; protect access. The named volume retains the encrypted SQLite database across restarts. Back up the volume and key securely. Local native startup exposes `GET /healthz` on `127.0.0.1:3000`; HTTP 503 means WhatsApp or order polling is unavailable. It contains no order or credential data. It is intentionally not published by Compose. Docker restarts the process after a crash; inspect health and logs to detect authentication failures.
+
+To relink after logout: stop the service, back up data, run `npm run reset-wa` with the same environment/data directory, then restart. Docker: `docker compose stop bot`, `docker compose run --rm bot node src/reset-wa.js`, `docker compose up -d bot`. This removes WhatsApp session keys only.
+
+## Security and validation
+
+Only the configured owner's direct chat can execute commands. Groups, status broadcasts and newsletters are rejected. Confirmations are short-lived, owner-bound and one-use. Credentials, WhatsApp keys and staged actions use AES-256-GCM encryption. The database directory is mode 700. Notification summaries and order fingerprints remain in the local database; protect the disk and backups. The key is held outside the database.
+
+Tests mock external services and cover token rotation, encryption, exclusive instance leasing, pagination loops, polling deduplication, delivery retry, cursor safety, confirmations, QC checks, currency guards, feed failures and owner authorization. They do not prove live account permissions or WhatsApp availability. Validate a read-only `!j product` and `!j orders` after linking, then test a confirmed stock change on one approved inactive SKU before broader use.
+
+## Official sources
+
+- [Jumia Vendor Center API documentation](https://vendorcenter.jumia.com/api-docs/)
+- [Jumia Product API documentation (PDF)](https://file.jumia-global.com.cn/jumia/rich_text/831dbbc0-2653-4c5d-a990-84a6d275f380.pdf)
+- [Jumia Orders and OAuth documentation (PDF)](https://file.jumia-global.com.cn/jumia/rich_text/d96d2019-7df2-4b86-b340-8327198efa06.pdf)
+- [Jumia official Postman collection](https://www.postman.com/jumiagandalf/jumia-vendor-api/documentation/ggwctko/vendor-api-collection)
+- [Baileys source](https://github.com/WhiskeySockets/Baileys) and [pairing guidance](https://github.com/WhiskeySockets/docs/blob/main/authentication/pairing-code.mdx)
+
+Contract checked against those sources on 2026-11-05. Review the current account documentation before expanding commands or changing price behavior.

@@ -1,0 +1,22 @@
+# Jumia endpoint contract
+
+Base: `https://vendor-api.jumia.com`. Bearer access token, OAuth refresh through `POST /token` using form encoding. Refresh responses rotate both access and refresh tokens. Persist the new refresh token before further calls. No credentials are sent to arbitrary URLs; redirects are rejected.
+
+| Operation | Documented endpoint | Mapping |
+| --- | --- | --- |
+| Order changes | `GET /orders` | `country`, optional `shopId`, `updatedAfter`, `updatedBefore`, `sort`, pagination `token` → `orders`, `nextToken` |
+| Recent orders | `GET /orders` | Uses the created date pair instead; never mixes created and updated pairs |
+| Order items | `GET /orders/items` | `orderId`, optional `shopId`; product fields nested under `items[].product` |
+| Product lookup | `GET /catalog/products` | `sellerSku`, optional `shopId`, `size`, `token` → `products`, `nextToken` |
+| Stock | `POST /feeds/products/stock` | `products:[{id,sellerSku,stock}]` |
+| Price | `POST /feeds/products/price` | `products:[{id,sellerSku,price:{value,salePrice:{value,startAt,endAt}}}]` |
+| Listing status | `POST /feeds/products/status` | `products:[{id,sellerSku,businessClients:[{businessClientCode,status}]}]` |
+| Feed result | `GET /feeds/{feedId}` | Terminal `COMPLETED` or `FAILED`; also inspect failed count/item errors |
+
+Use variation `id` (ProductSid), not parent product `id` (ProductSetSid), for stock, price and status. Country entries in product lookup have `code`, `qc.status` and `status`; status-write entries use `businessClientCode`. The bot requires current country QC `APPROVED`, a stricter rule than previously approved products potentially allowed by the API.
+
+The product API PDF states **all price values are USD**. The implementation therefore refuses NGN inputs and leaves price writes disabled. Enabling them sets a global price and clears the global sale price using null fields as documented; the global update can override country offers. Confirm the behavior with Jumia for your local shop before enabling. No automatic currency conversion is implemented. Order summaries use the provided local-currency amount; item output labels USD/local values explicitly.
+
+Orders accept a maximum three-month date range. Polling uses a seven-day initial window, two-minute overlap and at most 89 days after a prolonged outage. Cursor commits only after every page succeeds. API calls are spaced at least 350 ms apart, below the documented 200/minute limit for this process; other integrations share account limits. GET retries honor bounded Retry-After/backoff. Writes only retry after an explicit 401 rejection; network errors/5xx are ambiguous and are not automatically replayed.
+
+Sources are linked in the README. The public docs do not establish a supported order webhook or guarantee update latency. No undocumented webhook, Gmail scraping or browser session cookie is used.
