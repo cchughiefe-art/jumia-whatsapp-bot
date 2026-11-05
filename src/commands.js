@@ -8,7 +8,7 @@ export const HELP = `Jumia WhatsApp controls
 !j items ORDER_UUID
 !j product SELLER_SKU — exact SKU
 !j stock SELLER_SKU QUANTITY
-!j price SELLER_SKU AMOUNT USD — disabled by default
+!j price — unavailable until the feed currency contract is verified
 !j deactivate SELLER_SKU
 !j activate SELLER_SKU — separately disabled by default
 !j confirm CODE — authorizes one staged write, valid 2 minutes
@@ -53,33 +53,42 @@ export class Commands {
     if (!a[0]) throw new Error('An exact seller SKU is required. SKUs containing spaces are not supported by chat commands.');
     const { product, variation: v } = await this.api.variation(a[0]);
     const country = (v.businessClients || []).find(x => x.code === this.config.businessClient);
-    if (command === 'product') return JSON.stringify({ name: product.name, sellerSku: v.sellerSku, variation: v.variation, id: v.id, qc: country?.qc?.status || 'not created in country', status: country?.status, globalPriceUSD: v.globalPrice?.value, localOffer: country?.price }, null, 2);
+    if (command === 'product') {
+      const offer = country?.price;
+      const sale = offer?.salePrice;
+      const now = Date.now();
+      const start = sale?.startAt ? Date.parse(sale.startAt) : -Infinity;
+      const end = sale?.endAt ? Date.parse(sale.endAt) : Infinity;
+      const local = typeof offer?.localCurrency === 'string' && /^[A-Z]{3}$/.test(offer.localCurrency);
+      const saleValue = local ? sale?.localValue : sale?.value;
+      const regularValue = local ? offer?.localValue : offer?.value;
+      const saleActive = typeof saleValue === 'number' && Number.isFinite(saleValue) && saleValue >= 0 && now >= start && now <= end;
+      return JSON.stringify({ name: product.name, sellerSku: v.sellerSku, variation: typeof v.variation === 'string' ? v.variation.trim() : v.variation, id: v.id,
+        qc: country?.qc?.status || 'not created in country', status: country?.status,
+        globalPrice: v.globalPrice ? { currency: v.globalPrice.currency || null, value: v.globalPrice.value } : null,
+        currentOffer: offer ? { currency: (local ? offer.localCurrency : offer.currency) || null, regularPrice: regularValue ?? null, currentPrice: (saleActive ? saleValue : regularValue) ?? null, saleActive } : null,
+        localOffer: offer }, null, 2);
+    }
+    if (command === 'price') throw new Error('Price writes disabled: the live read response uses account currencies, while the published feed documentation says USD. The write currency must be verified before any price feed is sent.');
     if (!country || country.qc?.status !== 'APPROVED') throw new Error('This variation must be QC approved in the configured country before this bot submits a write.');
     const action = { command, sku: v.sellerSku, id: v.id };
     if (command === 'stock') {
       if (a.length !== 2 || !integer(a[1]) || Number(a[1]) > 1000000) throw new Error('Stock must be a whole number from 0 to 1000000');
       action.value = Number(a[1]);
     }
-    if (command === 'price') {
-      if (!this.config.allowPrice) throw new Error('Price writes disabled. Read docs/API-CONTRACT.md before setting ALLOW_PRICE_WRITES=true.');
-      if (a.length !== 3 || a[2] !== 'USD' || !/^\d+(\.\d{1,2})?$/.test(a[1]) || !(Number(a[1]) > 0) || Number(a[1]) > 100000) throw new Error('Use !j price SKU AMOUNT USD. API feed amounts are documented in USD, not NGN.');
-      action.value = Number(a[1]);
-    }
     if (command === 'activate' && !this.config.allowActivation) throw new Error('Activation is disabled to preserve your inactive-listing requirement.');
     const code = this.store.stage(owner, action);
-    return `Confirm ${command} for ${v.sellerSku}${action.value !== undefined ? ': '+action.value+(command === 'price' ? ' USD (NOT naira)' : ' units') : ''}.\n${command === 'price' ? 'This sets the global price, clears global sale price, and may override country offers.\n' : ''}Send !j confirm ${code} within 2 minutes. No change has been submitted yet.`;
+    return `Confirm ${command} for ${v.sellerSku}${action.value !== undefined ? ': '+action.value+' units' : ''}.\nSend !j confirm ${code} within 2 minutes. No change has been submitted yet.`;
   }
   async execute(a) {
+    if (a.command === 'price') throw new Error('Price writes disabled until the write currency is verified.');
     // Re-read approval and identity; do not trust stale data from staging.
     const { variation: v } = await this.api.variation(a.sku);
     const country = (v.businessClients || []).find(x => x.code === this.config.businessClient);
     if (v.id !== a.id || country?.qc?.status !== 'APPROVED') throw new Error('Product identity or approval changed. Stage the command again.');
     let type, payload = { id: a.id, sellerSku: a.sku };
     if (a.command === 'stock') { type = 'stock'; payload.stock = a.value; }
-    else if (a.command === 'price') {
-      if (!this.config.allowPrice) throw new Error('Price writes disabled');
-      type = 'price'; payload.price = { value: a.value, salePrice: { value: null, startAt: null, endAt: null } };
-    } else {
+    else {
       if (a.command === 'activate' && !this.config.allowActivation) throw new Error('Activation disabled');
       type = 'status'; payload.businessClients = [{ businessClientCode: this.config.businessClient, status: a.command === 'activate' ? 'ACTIVE' : 'INACTIVE' }];
     }

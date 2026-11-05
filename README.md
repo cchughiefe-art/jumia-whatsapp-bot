@@ -42,12 +42,12 @@ Tokens rotate automatically and are stored encrypted. Keep the `data` directory 
 | `!j stock SELLER_SKU 10` | Stage quantity update |
 | `!j deactivate SELLER_SKU` | Stage country listing deactivation |
 | `!j activate SELLER_SKU` | Stage activation only if explicitly enabled |
-| `!j price SELLER_SKU 8.50 USD` | Stage global USD price only if explicitly enabled |
+| `!j price SELLER_SKU 8.50 USD` | Unavailable until the write currency is verified |
 | `!j confirm CODE` | Submit the staged action once, within two minutes |
 | `!j feed FEED_UUID` | Check asynchronous processing and errors |
 | `!j sync` | Scan order changes immediately |
 
-Exact SKUs with no spaces are required. Write commands recheck country QC approval at confirmation. Pending-QC listings remain blocked. **Activation is disabled by default**, preserving the inactive-catalog requirement. **Price writes are disabled by default:** the documented product feed uses USD, not naira. Do not enter Nigerian selling prices as USD. Review [the API contract](docs/API-CONTRACT.md) before enabling price changes. Existing sale offers can be affected.
+Exact SKUs with no spaces are required. Write commands recheck country QC approval at confirmation. Pending-QC listings remain blocked. **Activation is disabled by default**, preserving the inactive-catalog requirement. **Price writes are blocked in code**, including previously staged confirmations. The live Nigerian account returns NGN offers while the published feed documentation describes USD. A read response does not establish the currency accepted by a write. `ALLOW_PRICE_WRITES=true` cannot override this block. Product output uses explicit currency fields from the response and leaves unknown global currencies null. Review [the API contract](docs/API-CONTRACT.md).
 
 Submitting a feed is not completion. The bot tracks its result and reports failures, including partial failures. An ambiguous POST timeout is not retried automatically; inspect Vendor Center/feed history before issuing another write. Cancellation, packing, shipping, images and variant-name edits are outside the current command set.
 

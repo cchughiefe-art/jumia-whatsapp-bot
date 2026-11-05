@@ -91,7 +91,7 @@ test('writes require confirmation and current QC; inactive payload and USD guard
   await assert.rejects(commands.handle('owner', '!j activate GLASS'), /disabled/);
   await assert.rejects(commands.handle('owner', '!j price GLASS 5320 NGN'), /disabled/);
   const prices = new Commands(api, store, { ...config, allowPrice: true }, {});
-  await assert.rejects(prices.handle('owner', '!j price GLASS 5320 NGN'), /USD/);
+  await assert.rejects(prices.handle('owner', '!j price GLASS 5320 NGN'), /write currency must be verified/);
   const pending = await commands.handle('owner', '!j deactivate GLASS');
   const pendingCode = pending.match(/confirm ([a-f0-9]+)/)[1]; approved = false;
   await assert.rejects(commands.handle('owner', '!j confirm ' + pendingCode), /approval changed/);
@@ -137,4 +137,21 @@ test('item formatting follows nested product schema and excludes buyer details',
   const commands = new Commands({ items: async () => ({ items: [{ id: 'item', product: { name: 'Glass', sellerSku: 'GLASS' }, status: 'PENDING', paidPriceLocal: 5320, buyerPhone: 'private', address: 'private' }] }) }, store, config, {});
   const result = await commands.handle('owner', '!j items 41ea7c3b-20f0-466d-a095-e6e909298180');
   assert.match(result, /GLASS/); assert.match(result, /5320/); assert.doesNotMatch(result, /private/);
+});
+
+test('live NGN offer is labelled correctly; missing global currency stays unknown', async t => {
+  const { store } = fixture(t);
+  const offer = { localCurrency: 'NGN', localValue: 10500, currency: 'NGN', value: 10500, salePrice: { localValue: 5320, value: 5320, startAt: '2020-01-01T00:00:00Z', endAt: '2035-01-01T00:00:00Z' } };
+  const v = { ...variation, variation: 'Black ', globalPrice: { value: 10500 }, businessClients: [{ code: 'jumia-ng', qc: { status: 'APPROVED' }, status: 'INACTIVE', price: offer }] };
+  const commands = new Commands({ variation: async () => ({ product: { name: 'Glass' }, variation: v }) }, store, { ...config, allowPrice: true }, {});
+  const result = JSON.parse(await commands.handle('owner', '!j product GLASS'));
+  assert.equal(result.globalPriceUSD, undefined);
+  assert.deepEqual(result.globalPrice, { currency: null, value: 10500 });
+  assert.deepEqual(result.currentOffer, { currency: 'NGN', regularPrice: 10500, currentPrice: 5320, saleActive: true });
+  assert.equal(result.variation, 'Black');
+  offer.salePrice.endAt = '2021-01-01T00:00:00Z';
+  assert.equal(JSON.parse(await commands.handle('owner', '!j product GLASS')).currentOffer.currentPrice, 10500);
+  await assert.rejects(commands.handle('owner', '!j price GLASS 5320 USD'), /write currency must be verified/);
+  const code = store.stage('owner', { command: 'price', sku: 'GLASS', id: v.id, value: 5 });
+  await assert.rejects(commands.handle('owner', '!j confirm ' + code), /write currency is verified/);
 });
