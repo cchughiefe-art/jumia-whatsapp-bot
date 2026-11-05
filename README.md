@@ -79,3 +79,13 @@ Tests mock external services and cover token rotation, encryption, exclusive ins
 - [Baileys source](https://github.com/WhiskeySockets/Baileys) and [pairing guidance](https://github.com/WhiskeySockets/docs/blob/main/authentication/pairing-code.mdx)
 
 Contract checked against those sources on 2026-11-05. Review the current account documentation before expanding commands or changing price behavior.
+
+## Automatic updates on Nervox
+
+Upload `auto-update.mjs` beside `start.mjs`. Add `GITHUB_UPDATE_TOKEN` to the root `.env`: use a fine-grained GitHub token restricted to `cchughiefe-art/jumia-whatsapp-bot` with repository **Contents: Read-only**. Set `AUTO_UPDATE_SECONDS=300` (default). Stop the server, set the panel startup file to `auto-update.mjs`, then start it. Keep Node 24 selected. Disable any panel feature that also overwrites files from a repository; this updater manages releases itself.
+
+The supervisor checks `main` on startup and every five minutes. It pins the commit's tree/blob hashes, fetches only package files and `src/*.js` (including nested JavaScript), installs locked dependencies in a separate release directory, checks syntax, gracefully stops the old process and starts the candidate. If the candidate exits during the first 30 seconds, it records the failed commit and restores the previous release. This detects startup crashes, not every runtime regression or Jumia permission error. Installation/network failures leave the running release alone and retry later. First installation may take several minutes.
+
+The root `.env` and absolute data directory stay in place, so WhatsApp pairing, rotated Jumia tokens and queued orders survive updates. The GitHub token is not passed to the bot or dependency installer. GitHub errors do not expose token values. The supervisor itself stays fixed; replace `auto-update.mjs` manually when its code changes. Release directories accumulate under `.updates`; preserve the current release and state if cleaning old releases manually. Run only one server process. To disable updates, stop it and change startup back to `start.mjs` (this runs the root code, which may be older than the latest managed release).
+
+Create/renew the token using [GitHub's official fine-grained token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens). Store it directly in the server `.env`, not in chat or the repository. Token expiration prevents future downloads but does not stop the installed bot. Anyone able to push to `main` can deploy code to this server, so protect repository write access.
