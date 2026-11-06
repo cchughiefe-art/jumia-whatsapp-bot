@@ -858,7 +858,16 @@ async function pollTelegram() {
           }
           continue;
         }
-        if (onboarding && (input === '/connect' || shopChoice || (!owner && input === '/start' && !(store.get('sellerMembership:' + user) || []).length && !(store.get('staff:' + c.shopId) || []).some(entry => entry.id === user)))) {
+        const newSellerStart = !owner && /^\/start(?:\s|$)/.test(input) &&
+          !(store.get('sellerMembership:' + user) || []).length &&
+          !(c.shopId && (store.get('staff:' + c.shopId) || []).some(entry => entry.id === user));
+        if (input === '/connect' || shopChoice || newSellerStart) {
+          if (!onboarding) {
+            await telegramReply(message.chat.id, owner
+              ? 'Seller signup needs JUMIA_SHOP_ID set to your existing shop ID on the server.'
+              : 'Seller signup is temporarily unavailable. Ask the bot owner to enable it.');
+            continue;
+          }
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           try {
             if (shopChoice) await telegramReply(message.chat.id, onboarding.choose(user, shopChoice[1], shopChoice[2] && Number(shopChoice[2])));
