@@ -34,7 +34,7 @@ export class Jumia {
     try { return await this.refreshing; } finally { this.refreshing = null; }
   }
   async request(path, { method = 'GET', query = {}, body } = {}) {
-    if (!/^\/(orders(?:\/items|\/shipment-providers|\/ready-to-ship|\/print-labels)?|v2\/orders\/pack|shops|catalog\/(?:products|stock)|feeds\/(?:[a-zA-Z0-9-]+|products\/(?:stock|price|status)))$/.test(path)) throw new Error('Endpoint not allowlisted');
+    if (!/^\/(orders(?:\/items|\/pack|\/shipment-providers|\/ready-to-ship|\/print-labels)?|v2\/orders\/pack|shops|catalog\/(?:products|stock)|feeds\/(?:[a-zA-Z0-9-]+|products\/(?:stock|price|status)))$/.test(path)) throw new Error('Endpoint not allowlisted');
     const url = new URL(path, 'https://vendor-api.jumia.com');
     for (const [k, v] of Object.entries(query)) for (const value of Array.isArray(v) ? v : [v]) if (value !== undefined && value !== '') url.searchParams.append(k, value);
     let token = await this.token();
@@ -55,7 +55,7 @@ export class Jumia {
       }
       if (!r.ok) {
         const error = new ApiError(r.status, r.headers.get('x-request-id'));
-        if (path === '/v2/orders/pack' && r.status === 400) {
+        if ((path === '/orders/pack' || path === '/v2/orders/pack') && r.status === 400) {
           const details = await r.json().catch(() => null);
           if (typeof details?.message === 'string') {
             const reason = details.message.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 250);
