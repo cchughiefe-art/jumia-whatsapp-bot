@@ -47,7 +47,7 @@ async function telegram(method, body) {
 async function telegramReply(chat, text, buttons) {
   const characters = Array.from(text);
   for (let i = 0; i < characters.length; i += 1800) {
-    await telegram('sendMessage', { chat_id: chat, text: characters.slice(i, i + 1800).join(''), ...(buttons && i + 1800 >= characters.length ? { reply_markup: { inline_keyboard: buttons } } : {}) });
+    await telegram('sendMessage', { chat_id: chat, text: characters.slice(i, i + 1800).join(''), ...(i + 1800 >= characters.length ? { reply_markup: { inline_keyboard: buttons === startMenu ? buttons : [...(buttons || []), homeButton] } } : {}) });
   }
 }
 
@@ -61,6 +61,7 @@ const startMenu = [
    { text: '🔎 Latest update', callback_data: 'feed:latest' }],
   [{ text: '🩺 Connection status', callback_data: 'home:health' }]
 ];
+const homeButton = [{ text: '🏠 Dashboard', callback_data: 'home:menu' }];
 const homeText = '🏪 Jumia Seller Dashboard\n\nChoose what you want to do below. New order alerts arrive on WhatsApp.\n\nType /help for the full command list.';
 
 function stockButtons(choices) {
@@ -79,7 +80,7 @@ async function handleStock(message, action) {
   }
   if (!stockFlow || Date.now() >= stockFlow.expires) {
     stockFlow = undefined;
-    if (action) return reply('This stock session expired. Start a new one.', startMenu);
+    return reply('This stock session expired. Tap Update stock to start again.', startMenu);
     return;
   }
   if (action) {
@@ -97,7 +98,7 @@ async function handleStock(message, action) {
       return id ? reply('Stock update sent to Jumia. Tap Check status to see when it’s applied.', feedButtons(id))
         : reply(result.replaceAll('!j ', '/'), startMenu);
     }
-    if (stockFlow.step !== 'variant' || !/^\d+$/.test(choice)) return;
+    if (stockFlow.step !== 'variant' || !/^\d+$/.test(choice)) return reply('That step is no longer active. Use the latest prompt.');
     const variant = stockFlow.matches[Number(choice)];
     if (!variant) return;
     Object.assign(stockFlow, { variant, step: 'quantity' });
@@ -129,6 +130,8 @@ async function handleStock(message, action) {
     return reply('Choose a variant:\n' + stockFlow.matches.map((item, i) => (i + 1) + '. ' + item.label).join('\n'),
       stockButtons([...stockFlow.matches.map((item, i) => [(i + 1) + '. ' + item.button, String(i)]), ['Cancel', 'cancel']]));
   }
+  if (stockFlow.step === 'variant') return reply('Tap a variant in the list above.');
+  if (stockFlow.step === 'confirm') return reply('Tap Confirm or Cancel in the latest stock prompt.');
   if (stockFlow.step === 'quantity') {
     if (!/^(0|[1-9]\d{0,6})$/.test(input) || Number(input) > 1000000) return reply('Enter a whole number from 0 to 1,000,000.');
     const { variant } = stockFlow;
@@ -335,7 +338,8 @@ async function showFeedStatus(chat, id) {
   const text = status === 'FAILED' || (status === 'COMPLETED' && failed)
     ? 'Jumia reported a failed update.'
     : status === 'COMPLETED' ? 'Jumia completed the update.'
-      : 'Jumia is still processing the update.';
+      : status ? 'Jumia status: ' + status + '. Check again shortly.'
+        : 'Jumia did not return a status. Check again shortly.';
   const details = feed.errorMessage || feed.feedItems?.find(item => item.errorMessage)?.errorMessage;
   return telegramReply(chat, text + (details ? '\n' + String(details).slice(0, 300) : ''),
     ['COMPLETED', 'FAILED'].includes(status) ? startMenu : feedButtons(id));
@@ -355,7 +359,7 @@ async function pollTelegram() {
             String(message.chat.id) !== telegramOwner) continue;
         if (!store.acceptMessage('telegram:' + update.update_id)) continue;
         const action = callback?.data || '';
-        if (action === 'home:health' || (!callback && /^\/(start|menu)(?:@\w+)?(?:\s|$)/.test(message.text?.trim() || ''))) {
+        if (['home:health', 'home:menu'].includes(action) || (!callback && /^\/(start|menu)(?:@\w+)?(?:\s|$)/.test(message.text?.trim() || ''))) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
           stockFlow = undefined;
           fulfillment = undefined;
@@ -365,7 +369,7 @@ async function pollTelegram() {
             : 'Waiting for first successful check';
           const status = '🩺 Connection status\n\nJumia: ' + (health.lastError ? 'Check failed' : health.lastSuccess ? 'Last check succeeded' : 'Waiting') +
             '\nLast successful check: ' + lastCheck + '\nWhatsApp: ' + (wa.online ? 'Connected' : 'Offline');
-          await telegramReply(message.chat.id, callback ? status : homeText, startMenu);
+          await telegramReply(message.chat.id, action === 'home:health' ? status : homeText, startMenu);
           continue;
         }
         if (action.startsWith('feed:') || (!callback && message.text?.trim() === '/feed')) {
