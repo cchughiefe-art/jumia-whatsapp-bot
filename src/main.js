@@ -54,7 +54,14 @@ async function telegramReply(chat, text, buttons) {
 
 let stockFlow;
 const stockOwner = 'telegram-stock:' + telegramOwner;
-const startMenu = [[{ text: 'Update Stock', callback_data: 'stock:start' }, { text: 'Pending Orders', callback_data: 'orders:pending' }], [{ text: 'Ready to Ship Orders', callback_data: 'orders:ready' }]];
+const startMenu = [
+  [{ text: '📦 Pending orders', callback_data: 'orders:pending' },
+   { text: '🚚 Ready to ship', callback_data: 'orders:ready' }],
+  [{ text: '✏️ Update stock', callback_data: 'stock:start' },
+   { text: '🔎 Latest update', callback_data: 'feed:latest' }],
+  [{ text: '🩺 Connection status', callback_data: 'home:health' }]
+];
+const homeText = '🏪 Jumia Seller Dashboard\n\nChoose what you want to do below. New order alerts arrive on WhatsApp.\n\nType /help for the full command list.';
 
 function stockButtons(choices) {
   return choices.map(([text, action]) => [{
@@ -348,9 +355,22 @@ async function pollTelegram() {
             String(message.chat.id) !== telegramOwner) continue;
         if (!store.acceptMessage('telegram:' + update.update_id)) continue;
         const action = callback?.data || '';
+        if (action === 'home:health' || (!callback && /^\/(start|menu)(?:@\w+)?(?:\s|$)/.test(message.text?.trim() || ''))) {
+          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+          stockFlow = undefined;
+          fulfillment = undefined;
+          const health = monitor.health;
+          const lastCheck = health.lastSuccess
+            ? new Intl.DateTimeFormat('en-NG', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Lagos' }).format(new Date(health.lastSuccess))
+            : 'Waiting for first successful check';
+          const status = '🩺 Connection status\n\nJumia: ' + (health.lastError ? 'Check failed' : health.lastSuccess ? 'Last check succeeded' : 'Waiting') +
+            '\nLast successful check: ' + lastCheck + '\nWhatsApp: ' + (wa.online ? 'Connected' : 'Offline');
+          await telegramReply(message.chat.id, callback ? status : homeText, startMenu);
+          continue;
+        }
         if (action.startsWith('feed:') || (!callback && message.text?.trim() === '/feed')) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          const id = callback ? action.slice(5) : store.get('telegramLatestFeed') || store.get('pendingFeeds')?.at(-1)?.id;
+          const id = callback && action !== 'feed:latest' ? action.slice(5) : store.get('telegramLatestFeed') || store.get('pendingFeeds')?.at(-1)?.id;
           try { await showFeedStatus(message.chat.id, id); }
           catch { await telegramReply(message.chat.id, 'Could not check Jumia right now. Try again shortly.', id && orderIdPattern.test(id) ? feedButtons(id) : startMenu); }
           continue;
