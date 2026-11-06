@@ -72,6 +72,17 @@ function stockButtons(choices) {
   }]);
 }
 
+async function readGlobalStock(variant) {
+  for await (const page of api.pages('/catalog/stock', { productSids: [variant.id], size: 10 }, 'products')) {
+    const stock = page.find(item => item.sellerSku === variant.sku && item.id === variant.id);
+    if (Number.isInteger(stock?.globalStock) && stock.globalStock >= 0) return stock.globalStock;
+  }
+}
+
+function stockLabel(value) {
+  return value === undefined ? 'Global stock: unavailable' : 'Global stock: ' + value + ' units';
+}
+
 async function handleStock(message, action) {
   const chat = message.chat.id;
   const reply = (text, buttons) => telegramReply(chat, text, buttons);
@@ -82,7 +93,6 @@ async function handleStock(message, action) {
   if (!stockFlow || Date.now() >= stockFlow.expires) {
     stockFlow = undefined;
     return reply('This stock session expired. Tap Update stock to start again.', startMenu);
-    return;
   }
   if (action) {
     const [namespace, id, choice] = action.split(':');
@@ -92,7 +102,20 @@ async function handleStock(message, action) {
       return reply('Stock update cancelled.', startMenu);
     }
     if (choice === 'confirm' && stockFlow.step === 'confirm') {
-      const { code } = stockFlow;
+      const { code, variant, currentStock, target } = stockFlow;
+      const fresh = await readGlobalStock(variant).catch(() => undefined);
+      if (fresh === undefined) return reply('Could not verify global stock. Tap Confirm to retry the lookup, or Cancel.',
+        stockButtons([['Confirm', 'confirm'], ['Cancel', 'cancel']]));
+      if (fresh === target) {
+        stockFlow = undefined;
+        return reply('Jumia already shows ' + target + ' units. No update needed.', startMenu);
+      }
+      if (fresh !== currentStock) {
+        Object.assign(stockFlow, { id: randomUUID(), currentStock: fresh, currentLabel: stockLabel(fresh) });
+        return reply('Stock changed or was unavailable when you opened this variant.\n' + variant.label +
+          '\n' + stockLabel(fresh) + '\nRequested total: ' + target + ' units. Confirm again to proceed.',
+          stockButtons([['Confirm', 'confirm'], ['Cancel', 'cancel']]));
+      }
       stockFlow = undefined;
       const result = await commands.handle(stockOwner, '!j confirm ' + code);
       const id = rememberTelegramFeed(result);
@@ -102,15 +125,9 @@ async function handleStock(message, action) {
     if (stockFlow.step !== 'variant' || !/^\d+$/.test(choice)) return reply('That step is no longer active. Use the latest prompt.');
     const variant = stockFlow.matches[Number(choice)];
     if (!variant) return;
-    let currentStock;
-    try {
-      for await (const page of api.pages('/catalog/stock', { productSids: [variant.id], size: 10 }, 'products')) {
-        const stock = page.find(item => item.sellerSku === variant.sku && Number.isInteger(item.globalStock) && item.globalStock >= 0);
-        if (stock) { currentStock = stock.globalStock; break; }
-      }
-    } catch { /* Stock editing remains available when the lookup fails. */ }
-    const currentLabel = currentStock === undefined ? 'Current stock: unavailable' : 'Current stock: ' + currentStock + ' units';
-    Object.assign(stockFlow, { variant, currentLabel, step: 'quantity' });
+    const currentStock = await readGlobalStock(variant).catch(() => undefined);
+    const currentLabel = stockLabel(currentStock);
+    Object.assign(stockFlow, { variant, currentStock, currentLabel, step: 'quantity' });
     if (variant.photo) {
       try { await telegram('sendPhoto', { chat_id: chat, photo: variant.photo, caption: variant.label.slice(0, 650) + '\n' + currentLabel }); }
       catch { /* The quantity prompt still works if Telegram cannot load the image. */ }
@@ -151,7 +168,7 @@ async function handleStock(message, action) {
     const staged = await commands.handle(stockOwner, '!j stock ' + variant.sku + ' ' + input);
     const code = staged.match(/Send !j confirm (\S+) within 2 minutes/)?.[1];
     if (!code) throw new Error('Could not prepare the stock confirmation');
-    Object.assign(stockFlow, { code, step: 'confirm', expires: Date.now() + 120000 });
+    Object.assign(stockFlow, { code, target: Number(input), step: 'confirm', expires: Date.now() + 120000 });
     return reply('Confirm stock update\n\n' + variant.label + '\n' + stockFlow.currentLabel + '\nNew total: ' + input + ' units',
       stockButtons([['Confirm', 'confirm'], ['Cancel', 'cancel']]));
   }
