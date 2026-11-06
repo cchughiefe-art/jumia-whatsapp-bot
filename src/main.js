@@ -513,21 +513,28 @@ async function showFeedStatus(chat, id) {
 }
 
 
+const sellerOrderLinks = new Map();
+
 async function sellerDashboard(user, chat, action) {
   const memberships = store.get('sellerMembership:' + user) || [];
   const shops = memberships.map(key => store.get(key)).filter(shop => shop?.owner === user);
-  const [, operation, shopId] = action.split(':');
+  const [, operation, key] = action.split(':');
+  const selection = operation === 'item' ? sellerOrderLinks.get(key) : undefined;
+  if (operation === 'item' && (!selection || selection.user !== user || selection.expires <= Date.now())) {
+    return telegramReply(chat, 'This order link expired. Open Recent orders again.');
+  }
+  const shopId = selection?.shopId || key || (shops.length === 1 ? shops[0].id : undefined);
   const shop = shops.find(entry => entry.id === shopId);
-  if (!operation || operation === 'shops') {
+  if ((!operation || operation === 'shops') && shops.length !== 1) {
     return telegramReply(chat, shops.length ? 'My Jumia shops' : 'No connected shops. Send /connect to add one.',
       shops.map(entry => orderButton(entry.name, 'seller:open:' + entry.id)));
   }
   if (!shop) return telegramReply(chat, 'This shop is not available to your account.');
   const back = [orderButton('My shops', 'seller:shops')];
-  if (operation === 'open') return telegramReply(chat, shop.name, [
+  if (!operation || operation === 'shops' || operation === 'open') return telegramReply(chat, shop.name, [
     orderButton('Recent orders', 'seller:orders:' + shop.id), ...back
   ]);
-  if (operation !== 'orders') return telegramReply(chat, 'Unknown shop action.', back);
+  if (!['orders', 'item'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
   const connection = store.get(shop.credentialKey);
   if (!connection?.oauth) throw new Error('Shop connection missing');
   const scopedStore = {
@@ -539,16 +546,39 @@ async function sellerDashboard(user, chat, action) {
     }
   };
   const sellerApi = new Jumia({ clientId: connection.clientId, country: c.country, shopId: shop.id }, scopedStore);
+  if (selection) {
+    const { items } = await sellerApi.items(selection.orderId);
+    if (!Array.isArray(items) || items.some(item => item.shopId && item.shopId !== shop.id)) {
+      throw new Error('Order items could not be verified for this shop');
+    }
+    const lines = items.map(item => [
+      item.product?.name || 'Unnamed item', item.product?.variation, item.product?.sellerSku,
+      item.quantity == null ? null : 'Qty ' + item.quantity, item.status
+    ].filter(Boolean).join(' · '));
+    return telegramReply(chat, shop.name + '\nOrder ' + selection.number + '\n\n' +
+      (lines.join('\n') || 'No items returned.'), [
+        orderButton('Recent orders', 'seller:orders:' + shop.id), ...back
+      ]);
+  }
   const end = Date.now();
   const orders = [];
   for await (const page of sellerApi.orders({ size: 10, sort: 'DESC',
     createdAfter: apiDate(end - 7 * 86400000), createdBefore: apiDate(end) })) {
-    orders.push(...page.filter(order => order.shopId === shop.id));
+    orders.push(...page.filter(order => order.shopId === shop.id && orderIdPattern.test(order.id)));
     if (orders.length >= 10) break;
   }
-  return telegramReply(chat, shop.name + '\n\n' + (orders.slice(0, 10).map(order =>
-    'Order ' + (order.number || order.id) + ' · ' + (order.status || 'Status unavailable')).join('\n') ||
-    'No shop-verified orders found in the last seven days.'), back);
+  for (const [token, link] of sellerOrderLinks) {
+    if (link.expires <= end) sellerOrderLinks.delete(token);
+  }
+  const buttons = orders.slice(0, 10).map(order => {
+    const token = randomUUID();
+    const number = order.number || order.id;
+    sellerOrderLinks.set(token, { user, shopId: shop.id, orderId: order.id, number, expires: end + 300000 });
+    return orderButton('Order ' + number + ' · ' + (order.status || 'Unknown'), 'seller:item:' + token);
+  });
+  while (sellerOrderLinks.size > 1000) sellerOrderLinks.delete(sellerOrderLinks.keys().next().value);
+  return telegramReply(chat, shop.name + '\n\n' + (buttons.length ? 'Tap an order to see its items.' :
+    'No shop-verified orders found in the last seven days.'), [...buttons, ...back]);
 }
 
 async function pollTelegram() {
