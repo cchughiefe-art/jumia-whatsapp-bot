@@ -41,11 +41,11 @@ export class Store {
     return this.transaction(() => {
       const r = this.db.prepare('SELECT * FROM lease WHERE id=1').get();
       if (r && r.owner !== this.lease && r.expires > Date.now()) return false;
-      this.db.prepare('INSERT INTO lease VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires').run(this.lease, Date.now() + 90000);
+      this.db.prepare('INSERT INTO lease VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires').run(this.lease, Date.now() + 60000);
       return true;
     });
   }
-  heartbeat() { return this.db.prepare('UPDATE lease SET expires=? WHERE id=1 AND owner=?').run(Date.now() + 90000, this.lease).changes === 1; }
+  heartbeat() { return this.db.prepare('UPDATE lease SET expires=? WHERE id=1 AND owner=?').run(Date.now() + 60000, this.lease).changes === 1; }
   release() { this.db.prepare('DELETE FROM lease WHERE owner=?').run(this.lease); }
   acceptMessage(id) {
     this.db.prepare('DELETE FROM messages WHERE at<?').run(Date.now() - 7 * 86400000);
