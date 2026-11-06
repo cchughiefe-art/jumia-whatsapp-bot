@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -43,10 +44,91 @@ async function telegram(method, body) {
   return data.result;
 }
 
-async function telegramReply(chat, text) {
+async function telegramReply(chat, text, buttons) {
   const characters = Array.from(text);
   for (let i = 0; i < characters.length; i += 1800) {
-    await telegram('sendMessage', { chat_id: chat, text: characters.slice(i, i + 1800).join('') });
+    await telegram('sendMessage', { chat_id: chat, text: characters.slice(i, i + 1800).join(''), ...(buttons && i + 1800 >= characters.length ? { reply_markup: { inline_keyboard: buttons } } : {}) });
+  }
+}
+
+
+let stockFlow;
+const stockOwner = 'telegram-stock:' + telegramOwner;
+const startMenu = [[{ text: 'Update Stock', callback_data: 'stock:start' }]];
+
+function stockButtons(choices) {
+  return choices.map(([text, action]) => [{
+    text: Array.from(text).slice(0, 70).join(''),
+    callback_data: 'stock:' + stockFlow.id + ':' + action
+  }]);
+}
+
+async function handleStock(message, action) {
+  const chat = message.chat.id;
+  const reply = (text, buttons) => telegramReply(chat, text, buttons);
+  if (action === 'stock:start' || message.text?.trim() === '/update_stock') {
+    stockFlow = { id: randomUUID(), expires: Date.now() + 300000, step: 'search' };
+    return reply('Enter the product name or seller SKU.', stockButtons([['Cancel', 'cancel']]));
+  }
+  if (!stockFlow || Date.now() >= stockFlow.expires) {
+    stockFlow = undefined;
+    if (action) return reply('This stock session expired. Start a new one.', startMenu);
+    return;
+  }
+  if (action) {
+    const [namespace, id, choice] = action.split(':');
+    if (namespace !== 'stock' || id !== stockFlow.id) return reply('This button is from an earlier stock session.');
+    if (choice === 'cancel') {
+      stockFlow = undefined;
+      return reply('Stock update cancelled.', startMenu);
+    }
+    if (choice === 'confirm' && stockFlow.step === 'confirm') {
+      const { code } = stockFlow;
+      stockFlow = undefined;
+      const result = await commands.handle(stockOwner, '!j confirm ' + code);
+      return reply(result.replaceAll('!j ', '/'), startMenu);
+    }
+    if (stockFlow.step !== 'variant' || !/^\d+$/.test(choice)) return;
+    const variant = stockFlow.matches[Number(choice)];
+    if (!variant) return;
+    Object.assign(stockFlow, { variant, step: 'quantity' });
+    return reply(variant.label + '\nEnter the new total stock (0–1,000,000).', stockButtons([['Cancel', 'cancel']]));
+  }
+  const input = message.text?.trim();
+  if (!input || input.startsWith('/')) return;
+  if (stockFlow.step === 'search') {
+    if (input.length < 2 || input.length > 100) return reply('Enter 2–100 characters from the product name or SKU.');
+    const query = input.toLowerCase().split(/\s+/);
+    const matches = new Map();
+    for await (const page of api.products()) {
+      for (const product of page) {
+        for (const variant of product.variations || []) {
+          const sku = variant.sellerSku;
+          if (!sku || /\s/.test(sku)) continue;
+          const label = [product.name, variant.variation, sku].filter(Boolean).join(' · ');
+          if (!query.every(word => label.toLowerCase().includes(word))) continue;
+          const country = variant.businessClients?.find(entry => entry.code === c.businessClient);
+          if (country?.qc?.status !== 'APPROVED') continue;
+          matches.set(sku, { sku, label, button: [variant.variation, sku].filter(Boolean).join(' · ') });
+          if (matches.size > 10) return reply('More than 10 variants match. Add the model or colour to narrow your search.');
+        }
+      }
+    }
+    if (!matches.size) return reply('No QC-approved variants matched. Try a different name or SKU.');
+    stockFlow.matches = [...matches.values()];
+    stockFlow.step = 'variant';
+    return reply('Choose a variant:\n' + stockFlow.matches.map((item, i) => (i + 1) + '. ' + item.label).join('\n'),
+      stockButtons([...stockFlow.matches.map((item, i) => [(i + 1) + '. ' + item.button, String(i)]), ['Cancel', 'cancel']]));
+  }
+  if (stockFlow.step === 'quantity') {
+    if (!/^(0|[1-9]\d{0,6})$/.test(input) || Number(input) > 1000000) return reply('Enter a whole number from 0 to 1,000,000.');
+    const { variant } = stockFlow;
+    const staged = await commands.handle(stockOwner, '!j stock ' + variant.sku + ' ' + input);
+    const code = staged.match(/Send !j confirm (\S+) within 2 minutes/)?.[1];
+    if (!code) throw new Error('Could not prepare the stock confirmation');
+    Object.assign(stockFlow, { code, step: 'confirm', expires: Date.now() + 120000 });
+    return reply('Set stock to ' + input + '?\n' + variant.label,
+      stockButtons([['Confirm', 'confirm'], ['Cancel', 'cancel']]));
   }
 }
 
@@ -54,15 +136,23 @@ async function pollTelegram() {
   let offset;
   while (!telegramStop.signal.aborted) {
     try {
-      const updates = await telegram('getUpdates', { offset, timeout: 20, allowed_updates: ['message'] });
+      const updates = await telegram('getUpdates', { offset, timeout: 20, allowed_updates: ['message', 'callback_query'] });
       for (const update of updates) {
         if (telegramStop.signal.aborted) return;
         offset = update.update_id + 1;
-        const message = update.message;
-        if (message?.chat?.type !== 'private' || String(message.from?.id) !== telegramOwner ||
+        const callback = update.callback_query;
+        const message = callback?.message || update.message;
+        if (message?.chat?.type !== 'private' || String((callback?.from || message.from)?.id) !== telegramOwner ||
             String(message.chat.id) !== telegramOwner) continue;
+        if (!store.acceptMessage('telegram:' + update.update_id)) continue;
+        if (callback || message.text?.trim() === '/update_stock' || (stockFlow && !message.text?.trim().startsWith('/'))) {
+          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+          try { await handleStock(message, callback?.data); }
+          catch (error) { await telegramReply(message.chat.id, 'Stock workflow failed: ' + String(error.message).slice(0, 500)); }
+          continue;
+        }
         const match = message.text?.trim().match(/^\/([a-z]+)(?:@\w+)?(?:\s+([\s\S]*))?$/);
-        if (!match || !store.acceptMessage('telegram:' + update.update_id)) continue;
+        if (!match) continue;
         const command = match[1] === 'start' ? 'help' : match[1];
         let reply;
         try {
@@ -70,7 +160,7 @@ async function pollTelegram() {
         } catch (error) {
           reply = 'Command failed: ' + String(error.message).slice(0, 1000);
         }
-        if (reply) await telegramReply(message.chat.id, reply.replace('Jumia WhatsApp controls', 'Jumia Telegram controls').replaceAll('!j ', '/'));
+        if (reply) await telegramReply(message.chat.id, reply.replace('Jumia WhatsApp controls', 'Jumia Telegram controls').replaceAll('!j ', '/'), command === 'help' ? startMenu : undefined);
       }
     } catch {
       if (telegramStop.signal.aborted) return;
