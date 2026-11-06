@@ -15,7 +15,8 @@ export function createOnboarding(store, origin, existingShop) {
     }
     if (sessions.size >= 100) throw new Error('Onboarding is busy. Try again later.');
     const token = randomBytes(24).toString('hex');
-    sessions.set(digest(token), { user, expires: Date.now() + ttl });
+    store.remove('onboard:' + user);
+    sessions.set(digest(token), { user, expires: Date.now() + ttl, used: false });
     return url.origin + '/connect/' + token;
   }
   async function handle(req, res) {
@@ -30,11 +31,11 @@ export function createOnboarding(store, origin, existingShop) {
       res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect Jumia</title><main><h1>Connect Jumia</h1>' + text + '</main>');
       return true;
     };
-    if (!session || session.expires <= Date.now()) return send(410, '<p>This link expired. Open Telegram and request another one.</p>');
+    if (!session || session.used || session.expires <= Date.now()) return send(410, '<p>This link expired. Open Telegram and request another one.</p>');
     if (req.method === 'GET') return send(200, '<p>Use your Vendor Center Self Authorization application.</p><form method="post" autocomplete="off"><p><label>Client ID <input name="clientId" required maxlength="200"></label></p><p><label>Refresh token <input type="password" name="refreshToken" required maxlength="12000"></label></p><button>Verify credentials</button></form>');
     if (req.method !== 'POST' || req.headers.origin !== url.origin ||
         req.headers['content-type']?.split(';')[0] !== 'application/x-www-form-urlencoded') return send(403, '<p>Request rejected.</p>');
-    sessions.delete(key);
+    session.used = true;
     try {
       const chunks = [];
       let bytes = 0;
@@ -53,9 +54,10 @@ export function createOnboarding(store, origin, existingShop) {
       const shops = [];
       for await (const page of api.pages('/shops', {}, 'shops')) {
         for (const shop of page) if (typeof shop.id === 'string' && uuid.test(shop.id) && shops.length < 50 &&
-          !shops.some(entry => entry.id === shop.id)) shops.push({ id: shop.id, name: String(shop.name || shop.id).slice(0, 100) });
+          !shops.some(entry => entry.id === shop.id.toLowerCase())) shops.push({ id: shop.id.toLowerCase(), name: String(shop.name || shop.id).slice(0, 100) });
       }
       if (!shops.length) return send(422, '<p>No authorized shops found. Check the application permissions.</p>');
+      if (sessions.get(key) !== session || session.expires <= Date.now()) return send(410, '<p>This attempt expired or was replaced. Use your latest Telegram link.</p>');
       const code = randomBytes(8).toString('hex');
       store.set('onboard:' + session.user, { clientId, oauth: values.get('oauth'), shops,
         codeHash: digest(code), expires: Date.now() + ttl });
@@ -70,6 +72,7 @@ export function createOnboarding(store, origin, existingShop) {
       const pending = store.get(key);
       if (!pending || pending.expires <= Date.now() || !/^[a-f0-9]{16}$/.test(code || '') ||
           !timingSafeEqual(Buffer.from(pending.codeHash), Buffer.from(digest(code)))) return 'Connection expired or code invalid.';
+      if (index === undefined && pending.shops.length === 1) return 'Connect ' + pending.shops[0].name + '? Confirm with /myshops ' + code + ' 1';
       if (index === undefined) return pending.shops.map((shop, i) => (i + 1) + '. ' + shop.name).join('\n') +
         '\n\nChoose with /myshops ' + code + ' NUMBER';
       const shop = pending.shops[index - 1];
