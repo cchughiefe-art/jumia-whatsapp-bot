@@ -53,7 +53,17 @@ export class Jumia {
         const ms = retry ? (Number.isFinite(Number(retry)) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : 1000 * 2 ** attempt;
         await sleep(Math.max(500, Math.min(60000, ms || 1000))); continue;
       }
-      if (!r.ok) throw new ApiError(r.status, r.headers.get('x-request-id'));
+      if (!r.ok) {
+        const error = new ApiError(r.status, r.headers.get('x-request-id'));
+        if (path === '/v2/orders/pack' && r.status === 400) {
+          const details = await r.json().catch(() => null);
+          if (typeof details?.message === 'string') {
+            const reason = details.message.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 250);
+            if (reason) error.message += ' — ' + reason;
+          }
+        }
+        throw error;
+      }
       return r.status === 204 ? {} : r.json();
     }
     throw new Error('Jumia request exhausted retries');
