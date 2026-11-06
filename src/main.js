@@ -836,6 +836,21 @@ async function pollTelegram() {
         if (message?.chat?.type !== 'private' || String(message.chat.id) !== user) continue;
         const owner = user === telegramOwner;
         const input = callback ? '' : message.text?.trim() || '';
+        if (owner && input === '/shop_id') {
+          if (!store.acceptMessage('telegram:' + update.update_id)) continue;
+          try {
+            const shops = [];
+            for await (const page of api.pages('/shops', {}, 'shops')) {
+              for (const shop of page) {
+                if (orderIdPattern.test(shop.id)) shops.push((shop.name || 'Shop') + ' — ' + shop.id);
+              }
+            }
+            await telegramReply(message.chat.id, shops.length ? shops.join('\n') : 'Jumia returned no shop IDs.');
+          } catch {
+            await telegramReply(message.chat.id, 'Could not retrieve shop IDs from Jumia. Check the connection and try again.');
+          }
+          continue;
+        }
         const shopChoice = input.match(/^\/myshops\s+([a-f0-9]{16})(?:\s+([1-9]\d?))?$/);
         if (/^\/credentials(?:\s|$)/.test(input)) {
           const remove = () => telegram('deleteMessage', { chat_id: message.chat.id, message_id: message.message_id });
