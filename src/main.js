@@ -273,8 +273,9 @@ function orderButton(text, data) {
   return [{ text: Array.from(text).slice(0, 70).join(''), callback_data: data }];
 }
 
-async function fulfillmentItems(id) {
-  const { items } = await api.items(id);
+async function fulfillmentItems(id, orderApi = api, shopId) {
+  const { items } = await orderApi.items(id);
+  if (shopId && items?.some(item => item.shopId && item.shopId !== shopId)) throw new Error('Unexpected shop on order item');
   if (!Array.isArray(items)) throw new Error('Jumia did not return an item list');
   return items.filter(item => orderIdPattern.test(item.id));
 }
@@ -321,27 +322,30 @@ async function resumeFulfillment(chat) {
     ids.map(id => orderButton('Order ' + id, 'order:' + id)));
 }
 
-function showPackageSelection(chat, state) {
-  const buttons = state.eligible.map((item, index) => orderButton(
+function showPackageSelection(chat, state, button = orderButton) {
+  const buttons = state.eligible.map((item, index) => button(
     (state.selected.has(item.id) ? '✓ ' : '○ ') + [item.product?.name || 'Item', item.product?.variation, item.product?.sellerSku].filter(Boolean).join(' · '),
     'toggleItem:' + state.id + ':' + index));
-  if (state.selected.size) buttons.push(orderButton('Choose drop-off centre', 'chooseProvider:' + state.id));
-  buttons.push(orderButton('Cancel', 'order:' + state.order));
+  if (state.selected.size) buttons.push(button('Choose drop-off centre', 'chooseProvider:' + state.id));
+  buttons.push(button('Cancel', 'order:' + state.order));
   return telegramReply(chat, state.selected.size + ' of ' + state.eligible.length +
     ' items selected for this package. Tap an item to include or remove it.', buttons);
 }
 
-async function handleFulfillment(chat, action, tracking) {
+async function handleFulfillment(chat, action, tracking, scope) {
+  const orderApi = scope?.api || api;
+  const button = scope?.button || orderButton;
+  const refresh = scope?.refresh || (id => showPendingOrder(chat, id));
   const [step, key, index] = action.split(':');
   if (step === 'pack' || step === 'ready' || step === 'label') {
     if (!orderIdPattern.test(key)) return;
-    const items = await fulfillmentItems(key);
-    const state = { id: randomUUID(), chat: String(chat), order: key, expires: Date.now() + 300000 };
+    const items = await fulfillmentItems(key, orderApi, scope?.shopId);
+    const state = { id: randomUUID(), chat: String(chat), shopId: scope?.shopId, order: key, expires: Date.now() + 300000 };
     if (step === 'pack') {
       const eligible = pendingUnpacked(items);
-      if (!eligible.length) return showPendingOrder(chat, key);
+      if (!eligible.length) return refresh(key);
       fulfillment = { ...state, step: 'selectItems', eligible, selected: new Set(eligible.map(item => item.id)) };
-      return showPackageSelection(chat, fulfillment);
+      return showPackageSelection(chat, fulfillment, button);
 
     }
     const status = step === 'ready' ? 'PENDING' : 'READY_TO_SHIP';
@@ -352,34 +356,34 @@ async function handleFulfillment(chat, action, tracking) {
       group.push(item.id);
       groups.set(item.trackingNumber, group);
     }
-    if (!groups.size) return showPendingOrder(chat, key);
+    if (!groups.size) return refresh(key);
     fulfillment = { ...state, step, groups: [...groups] };
     return telegramReply(chat, step === 'ready' ? 'Choose the package to mark Ready to Ship.' : 'Choose the package label to download.',
-      fulfillment.groups.map(([number], i) => orderButton(number, 'package:' + state.id + ':' + i)));
+      fulfillment.groups.map(([number], i) => button(number, 'package:' + state.id + ':' + i)));
   }
   const state = fulfillment;
-  if (!state || state.chat !== String(chat) || state.id !== key || Date.now() >= state.expires) {
+  if (!state || state.chat !== String(chat) || state.shopId !== scope?.shopId || state.id !== key || Date.now() >= state.expires) {
     return telegramReply(chat, 'This fulfillment selection expired. Reopen the order.');
   }
-  const back = [orderButton('Refresh order', 'order:' + state.order)];
+  const back = [button('Refresh order', 'order:' + state.order)];
   if (step === 'toggleItem' && state.step === 'selectItems') {
     const item = state.eligible[Number(index)];
     if (!item) return;
     if (state.selected.has(item.id)) state.selected.delete(item.id);
     else state.selected.add(item.id);
-    return showPackageSelection(chat, state);
+    return showPackageSelection(chat, state, button);
   }
   if (step === 'chooseProvider' && state.step === 'selectItems' && state.selected.size) {
     const ids = [...state.selected];
-    const { orderItems } = await api.request('/orders/shipment-providers', { query: { orderItemId: ids } });
+    const { orderItems } = await orderApi.request('/orders/shipment-providers', { query: { orderItemId: ids } });
     const providers = availableProviders(orderItems, ids);
     if (!providers.length) {
       await telegramReply(chat, 'No shared drop-off centre for this selection. Choose a smaller package.');
-      return showPackageSelection(chat, state);
+      return showPackageSelection(chat, state, button);
     }
     Object.assign(state, { step: 'pack', ids, providers, items: state.eligible.filter(item => state.selected.has(item.id)) });
     return telegramReply(chat, 'Choose a drop-off centre for ' + ids.length + ' selected items.',
-      [...providers.map((provider, i) => orderButton(provider.name, 'provider:' + state.id + ':' + i)), ...back]);
+      [...providers.map((provider, i) => button(provider.name, 'provider:' + state.id + ':' + i)), ...back]);
   }
   if (step === 'provider' && state.step === 'pack') {
     const provider = state.providers[Number(index)];
@@ -387,37 +391,37 @@ async function handleFulfillment(chat, action, tracking) {
     state.provider = provider;
     state.step = provider.trackingRequired ? 'tracking' : 'confirmPack';
     const summary = state.items.map(item => [item.product?.name || item.id, item.product?.variation, item.product?.sellerSku].filter(Boolean).join(' · ')).join('\n');
-    if (provider.trackingRequired) return telegramReply(chat, 'Centre: ' + provider.name + '\n' + summary + '\nThis centre requires a tracking code. Send /tracking CODE.', back);
+    if (provider.trackingRequired) return telegramReply(chat, 'Centre: ' + provider.name + '\n' + summary + '\nThis centre requires a tracking code. Send ' + (scope ? scope.tracking(state.id) : '/tracking CODE') + '.', back);
     return telegramReply(chat, 'Centre: ' + provider.name + '\n' + summary + '\nConfirm once the items are physically packed.',
-      [orderButton('Confirm packing', 'submitPack:' + state.id), ...back]);
+      [button('Confirm packing', 'submitPack:' + state.id), ...back]);
   }
   if (step === 'tracking' && state.step === 'tracking') {
     if (!/^[A-Za-z0-9._-]{1,100}$/.test(tracking)) throw new Error('Use /tracking followed by the carrier tracking code');
     state.tracking = tracking;
     state.step = 'confirmPack';
     return telegramReply(chat, 'Confirm packing for ' + state.provider.name + ' with tracking code ' + tracking + '?',
-      [orderButton('Confirm packing', 'submitPack:' + state.id), ...back]);
+      [button('Confirm packing', 'submitPack:' + state.id), ...back]);
   }
   if (step === 'package' && ['ready', 'label'].includes(state.step)) {
     const group = state.groups[Number(index)];
     if (!group) return;
     const [number, ids] = group;
     if (state.step === 'label') {
-      const result = await api.request('/orders/print-labels', { method: 'POST', body: { orderItemIds: ids } });
+      const result = await orderApi.request('/orders/print-labels', { method: 'POST', body: { orderItemIds: ids } });
       const label = result.success?.labels?.find(entry => entry.trackingNumber === number);
       if (!label) throw new Error('Jumia did not generate this package label');
       return sendShippingLabel(chat, label);
     }
     Object.assign(state, { number, ids, step: 'confirmReady' });
     return telegramReply(chat, 'Mark package ' + number + ' Ready to Ship?',
-      [orderButton('Confirm Ready to Ship', 'submitReady:' + state.id), ...back]);
+      [button('Confirm Ready to Ship', 'submitReady:' + state.id), ...back]);
   }
   if (step === 'submitPack' && state.step === 'confirmPack') {
     fulfillment = undefined;
-    const fresh = pendingUnpacked(await fulfillmentItems(state.order));
+    const fresh = pendingUnpacked(await fulfillmentItems(state.order, orderApi, scope?.shopId));
     if (!state.ids.every(id => fresh.some(item => item.id === id))) throw new Error('Order items changed. Refresh the order.');
-    rememberFulfillment(state.order);
-    const result = await api.request('/v2/orders/pack', { method: 'POST', body: { packages: [{
+    if (!scope) rememberFulfillment(state.order);
+    const result = await orderApi.request('/v2/orders/pack', { method: 'POST', body: { packages: [{
       orderItems: state.ids, shipmentProviderId: state.provider.id,
       ...(state.tracking ? { trackingCode: state.tracking } : {})
     }] } });
@@ -428,12 +432,12 @@ async function handleFulfillment(chat, action, tracking) {
   }
   if (step === 'submitReady' && state.step === 'confirmReady') {
     fulfillment = undefined;
-    const fresh = await fulfillmentItems(state.order);
+    const fresh = await fulfillmentItems(state.order, orderApi, scope?.shopId);
     if (!state.ids.every(id => fresh.some(item => item.id === id && item.status === 'PENDING' && item.trackingNumber === state.number))) {
       throw new Error('Package status changed. Refresh the order.');
     }
-    rememberFulfillment(state.order);
-    const result = await api.request('/orders/ready-to-ship', { method: 'POST', body: { orderItemIds: state.ids } });
+    if (!scope) rememberFulfillment(state.order);
+    const result = await orderApi.request('/orders/ready-to-ship', { method: 'POST', body: { orderItemIds: state.ids } });
     const confirmed = result.success?.packages?.flatMap(entry => entry.orderItemIds || entry.orderItems || []) || [];
     return telegramReply(chat, state.ids.every(id => confirmed.includes(id)) && !result.error?.orderItems?.length
       ? 'Ready to Ship. Refresh the order to get the label.'
@@ -520,8 +524,8 @@ async function sellerDashboard(user, chat, action, args = []) {
   const memberships = store.get('sellerMembership:' + user) || [];
   const shops = memberships.map(key => store.get(key)).filter(shop => shop?.owner === user);
   const [, operation, key, argument] = action.split(':');
-  const selection = operation === 'item' ? sellerOrderLinks.get(key) : undefined;
-  if (operation === 'item' && (!selection || selection.user !== user || selection.expires <= Date.now())) {
+  const selection = ['item', 'fulfill'].includes(operation) ? sellerOrderLinks.get(key) : undefined;
+  if (['item', 'fulfill'].includes(operation) && (!selection || selection.user !== user || selection.expires <= Date.now())) {
     return telegramReply(chat, 'This order link expired. Open Recent orders again.');
   }
   const stockLink = operation === 'confirmStock' ? sellerStockDrafts.get(user) :
@@ -539,7 +543,7 @@ async function sellerDashboard(user, chat, action, args = []) {
     orderButton('Recent orders', 'seller:orders:' + shop.id),
     orderButton('Update stock', 'seller:stock:' + shop.id), ...back
   ]);
-  if (!['orders', 'item', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
+  if (!['orders', 'item', 'fulfill', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
   const connection = store.get(shop.credentialKey);
   if (!connection?.oauth) throw new Error('Shop connection missing');
   const scopedStore = {
@@ -602,6 +606,23 @@ async function sellerDashboard(user, chat, action, args = []) {
       orderButton('Refresh status', 'seller:stockStatus:' + key), ...back
     ]);
   }
+  const scopedButton = (label, nextAction) => {
+    if (nextAction.startsWith('order:')) return orderButton(label, 'seller:item:' + (selection.root || key));
+    const token = randomUUID();
+    sellerOrderLinks.set(token, { ...selection, root: selection.root || key, nextAction });
+    while (sellerOrderLinks.size > 1000) sellerOrderLinks.delete(sellerOrderLinks.keys().next().value);
+    return orderButton(label, 'seller:fulfill:' + token);
+  };
+  if (operation === 'fulfill') {
+    if (!selection.nextAction) return telegramReply(chat, 'Open the order again.');
+    const trackingCode = args[0];
+    if (selection.nextAction.startsWith('tracking:') && !trackingCode) return;
+    return handleFulfillment(chat, selection.nextAction, trackingCode, {
+      api: sellerApi, shopId: shop.id, button: scopedButton,
+      refresh: () => sellerDashboard(user, chat, 'seller:item:' + (selection.root || key)),
+      tracking: id => '/shop_tracking ' + scopedButton('Tracking', 'tracking:' + id)[0].callback_data.split(':').at(-1) + ' CODE'
+    });
+  }
   if (selection) {
     const { items } = await sellerApi.items(selection.orderId);
     if (!Array.isArray(items) || items.some(item => item.shopId && item.shopId !== shop.id)) {
@@ -613,6 +634,9 @@ async function sellerDashboard(user, chat, action, args = []) {
     ].filter(Boolean).join(' · '));
     return telegramReply(chat, shop.name + '\nOrder ' + selection.number + '\n\n' +
       (lines.join('\n') || 'No items returned.'), [
+        ...(pendingUnpacked(items).length ? [scopedButton('Choose drop-off centre', 'pack:' + selection.orderId)] : []),
+        ...(items.some(item => item.status === 'PENDING' && item.trackingNumber) ? [scopedButton('Mark Ready to Ship', 'ready:' + selection.orderId)] : []),
+        ...(items.some(item => item.status === 'READY_TO_SHIP' && item.trackingNumber) ? [scopedButton('Get shipping label', 'label:' + selection.orderId)] : []),
         orderButton('Recent orders', 'seller:orders:' + shop.id), ...back
       ]);
   }
@@ -665,11 +689,12 @@ async function pollTelegram() {
           continue;
         }
         const stockInput = input.match(/^\/shop_stock\s+([a-f0-9-]{36})\s+(\S+)\s+(\d+)$/i);
-        const sellerAction = callback?.data || (stockInput ? 'seller:stageStock:' + stockInput[1] : '');
+        const shopTracking = input.match(/^\/shop_tracking\s+([a-f0-9-]{36})\s+([A-Za-z0-9._-]{1,100})$/);
+        const sellerAction = shopTracking ? 'seller:fulfill:' + shopTracking[1] : callback?.data || (stockInput ? 'seller:stageStock:' + stockInput[1] : '');
         if (onboarding && (input === '/shops' || sellerAction.startsWith('seller:'))) {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          try { await sellerDashboard(user, message.chat.id, sellerAction, stockInput?.slice(2)); }
+          try { await sellerDashboard(user, message.chat.id, sellerAction, shopTracking ? [shopTracking[2]] : stockInput?.slice(2)); }
           catch { await telegramReply(message.chat.id, 'Could not load this shop from Jumia. Check the connection and try again.'); }
           continue;
         }
