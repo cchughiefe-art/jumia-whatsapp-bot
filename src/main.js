@@ -177,17 +177,32 @@ async function handleStock(message, action) {
 
 const orderIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
-async function pendingOrders(chat, status = 'PENDING') {
-  const orders = [];
+async function pendingOrders(chat, status = 'PENDING', offset = 0, orderNumber) {
+  const orders = new Map();
+  const end = Date.now();
   for await (const page of api.orders({
-    status, sort: 'DESC', size: 10,
-    createdAfter: apiDate(Date.now() - 7 * 86400000), createdBefore: apiDate(Date.now())
+    status, sort: 'DESC', size: 50,
+    createdAfter: apiDate(end - 7 * 86400000), createdBefore: apiDate(end)
   })) {
-    orders.push(...page.filter(order => orderIdPattern.test(order.id)));
-    if (orders.length >= 10) break;
+    for (const order of page) {
+      if (!orderIdPattern.test(order.id)) continue;
+      if (orderNumber && String(order.number) !== orderNumber && order.id.toLowerCase() !== orderNumber.toLowerCase()) continue;
+      orders.set(order.id, order);
+    }
+    if (orders.size > offset + 10 || (orderNumber && orders.size)) break;
   }
-  return telegramReply(chat, (status === 'PENDING' ? 'Pending orders' : 'Ready to Ship orders') + ' from the last 7 days. Tap an order to open it.' + (orders.length ? '' : '\nNo matching orders.'),
-    orders.slice(0, 10).map(order => [{ text: 'Order ' + (order.number || order.id), callback_data: 'order:' + order.id }]));
+  const rows = [...orders.values()].slice(offset, offset + 10);
+  const buttons = rows.map(order => orderButton('Order ' + (order.number || order.id), 'order:' + order.id));
+  if (!orderNumber) {
+    const navigation = [];
+    if (offset > 0) navigation.push(...orderButton('Previous', 'orders:page:' + status + ':' + (offset - 10)));
+    if (orders.size > offset + 10) navigation.push(...orderButton('Next', 'orders:page:' + status + ':' + (offset + 10)));
+    if (navigation.length) buttons.push(navigation);
+    buttons.push(orderButton('Search by order number', 'orders:search'));
+  }
+  const title = orderNumber ? 'Order search' : status === 'PENDING' ? 'Pending orders' : 'Ready to Ship orders';
+  return telegramReply(chat, title + ' · last 7 days\n' +
+    (rows.length ? 'Tap an order to open it.' : 'No matching orders.'), buttons);
 }
 
 async function showPendingOrder(chat, id) {
@@ -441,6 +456,8 @@ async function pollTelegram() {
             String(message.chat.id) !== telegramOwner) continue;
         if (!store.acceptMessage('telegram:' + update.update_id)) continue;
         const action = callback?.data || '';
+        const orderSearch = !callback && message.text?.trim().match(/^\/find_order\s+([a-z0-9-]{1,36})$/i);
+        const orderPage = action.match(/^orders:page:(PENDING|READY_TO_SHIP):(\d{1,5})$/);
         if (['home:health', 'home:menu'].includes(action) || (!callback && /^\/(start|menu)(?:@\w+)?(?:\s|$)/.test(message.text?.trim() || ''))) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
           stockFlow = undefined;
@@ -472,10 +489,13 @@ async function pollTelegram() {
           }
           continue;
         }
-        if (action === 'orders:resume' || action === 'orders:ready' || callback?.data === 'orders:pending' || callback?.data?.startsWith('order:') || (!callback && message.text?.trim() === '/pending')) {
+        if (orderSearch || orderPage || action === 'orders:search' || action === 'orders:resume' || action === 'orders:ready' || callback?.data === 'orders:pending' || callback?.data?.startsWith('order:') || (!callback && message.text?.trim() === '/pending')) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
           try {
-            if (callback?.data?.startsWith('order:')) await showPendingOrder(message.chat.id, callback.data.slice(6));
+            if (action === 'orders:search') await telegramReply(message.chat.id, 'Send /find_order followed by the order number. Example: /find_order 123456789');
+            else if (orderSearch) await pendingOrders(message.chat.id, 'ALL', 0, orderSearch[1]);
+            else if (orderPage) await pendingOrders(message.chat.id, orderPage[1], Number(orderPage[2]));
+            else if (callback?.data?.startsWith('order:')) await showPendingOrder(message.chat.id, callback.data.slice(6));
             else if (action === 'orders:resume') {
               await resumeFulfillment(message.chat.id);
             }
@@ -566,9 +586,9 @@ async function sendWhatsAppNotice(text) {
     ].join('\n'));
   }
   await wa.send(text + '\n\n' + lines.join('\n\n'));
-  for (const { photo, caption } of photos.values()) {
-    try { await wa.sendPhoto(photo, caption); }
-    catch { console.error('WhatsApp order photo could not be delivered'); }
+  if (photos.size) {
+    const queued = store.get('whatsappPhotoQueue') || [];
+    store.set('whatsappPhotoQueue', [...queued, ...[...photos.values()].map(photo => ({ ...photo, attempts: 0 }))]);
   }
 }
 
@@ -585,6 +605,21 @@ async function deliverTelegramNotices() {
     const readback = /^Jumia feed [^:]+: COMPLETED\n/.test(text) ? await stockReadback(id) : '';
     await telegramReply(telegramOwner, text + readback, feedButtons(id));
     store.ack(notice.id);
+  }
+}
+
+async function deliverOrderPhotos() {
+  const queued = store.get('whatsappPhotoQueue') || [];
+  for (let index = 0; index < Math.min(queued.length, 10); index++) {
+    const photo = queued[index];
+    const pending = store.get('whatsappPhotoQueue') || [];
+    let retry;
+    try { await wa.sendPhoto(photo.photo, photo.caption); }
+    catch {
+      if (photo.attempts < 4) retry = { ...photo, attempts: photo.attempts + 1 };
+      else console.error('WhatsApp order photo exhausted retries');
+    }
+    store.set('whatsappPhotoQueue', [...pending.slice(1), ...(retry ? [retry] : [])]);
   }
 }
 
@@ -611,6 +646,7 @@ async function tick() {
     } else if (wa.online) {
       try { await monitor.deliver(); } catch { console.error('Order alert delivery deferred'); }
     }
+    if (wa.online) await deliverOrderPhotos().catch(() => console.error('WhatsApp photo delivery deferred'));
   })();
   await running;
   if (!stopped) timer = setTimeout(tick, c.pollSeconds * 1000);
