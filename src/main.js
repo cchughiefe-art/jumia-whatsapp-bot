@@ -86,7 +86,9 @@ async function handleStock(message, action) {
       const { code } = stockFlow;
       stockFlow = undefined;
       const result = await commands.handle(stockOwner, '!j confirm ' + code);
-      return reply(result.replaceAll('!j ', '/'), startMenu);
+      const id = rememberTelegramFeed(result);
+      return id ? reply('Stock update sent to Jumia. Tap Check status to see when it’s applied.', feedButtons(id))
+        : reply(result.replaceAll('!j ', '/'), startMenu);
     }
     if (stockFlow.step !== 'variant' || !/^\d+$/.test(choice)) return;
     const variant = stockFlow.matches[Number(choice)];
@@ -303,6 +305,35 @@ async function handleFulfillment(chat, action, tracking) {
   }
 }
 
+
+function rememberTelegramFeed(reply) {
+  const id = reply?.match(/Feed: ([a-f0-9-]{36})/i)?.[1];
+  if (id && orderIdPattern.test(id)) {
+    store.set('telegramLatestFeed', id);
+    return id;
+  }
+}
+
+function feedButtons(id) {
+  return [orderButton('Check status', 'feed:' + id), ...startMenu];
+}
+
+async function showFeedStatus(chat, id) {
+  if (!id) return telegramReply(chat, 'No recent submission found. Use the Check status button on your next update.', startMenu);
+  if (!orderIdPattern.test(id)) throw new Error('Invalid feed ID');
+  const feed = await api.feedStatus(id);
+  const status = String(feed.status || '').toUpperCase();
+  const failed = Number(feed.failed || 0) > 0 ||
+    feed.feedItems?.some(item => /FAIL|ERROR/i.test(item.status || '') || item.errorMessage || item.errors?.length);
+  const text = status === 'FAILED' || (status === 'COMPLETED' && failed)
+    ? 'Jumia reported a failed update.'
+    : status === 'COMPLETED' ? 'Jumia completed the update.'
+      : 'Jumia is still processing the update.';
+  const details = feed.errorMessage || feed.feedItems?.find(item => item.errorMessage)?.errorMessage;
+  return telegramReply(chat, text + (details ? '\n' + String(details).slice(0, 300) : ''),
+    ['COMPLETED', 'FAILED'].includes(status) ? startMenu : feedButtons(id));
+}
+
 async function pollTelegram() {
   let offset;
   while (!telegramStop.signal.aborted) {
@@ -317,6 +348,13 @@ async function pollTelegram() {
             String(message.chat.id) !== telegramOwner) continue;
         if (!store.acceptMessage('telegram:' + update.update_id)) continue;
         const action = callback?.data || '';
+        if (action.startsWith('feed:') || (!callback && message.text?.trim() === '/feed')) {
+          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+          const id = callback ? action.slice(5) : store.get('telegramLatestFeed') || store.get('pendingFeeds')?.at(-1)?.id;
+          try { await showFeedStatus(message.chat.id, id); }
+          catch { await telegramReply(message.chat.id, 'Could not check Jumia right now. Try again shortly.', id && orderIdPattern.test(id) ? feedButtons(id) : startMenu); }
+          continue;
+        }
         const tracking = !callback && message.text?.trim().match(/^\/tracking\s+(.+)$/);
         if (/^(pack|ready|label|provider|package|submitPack|submitReady):/.test(action) || tracking) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
@@ -352,6 +390,11 @@ async function pollTelegram() {
           reply = await commands.handle('telegram:' + telegramOwner, '!j ' + command + ' ' + (match[2] || ''));
         } catch (error) {
           reply = 'Command failed: ' + String(error.message).slice(0, 1000);
+        }
+        const feedId = rememberTelegramFeed(reply);
+        if (feedId) {
+          await telegramReply(message.chat.id, 'Update sent to Jumia. Tap Check status to see when it’s applied.', feedButtons(feedId));
+          continue;
         }
         if (reply) await telegramReply(message.chat.id, reply.replace('Jumia WhatsApp controls', 'Jumia Telegram controls').replaceAll('!j ', '/'), command === 'help' ? startMenu : undefined);
       }
