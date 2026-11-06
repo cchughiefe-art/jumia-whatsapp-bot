@@ -25,7 +25,6 @@ const store = new Store(resolve(process.env.DATA_DIR || './data'), process.env.D
 if (!store.acquire()) throw new Error('Another bot instance holds this database lease. Use one process only.');
 const api = new Jumia(c, store);
 const onboarding = c.shopId ? createOnboarding(store, c.shopId) : null;
-const onboardingUsers = new Set((process.env.TELEGRAM_ONBOARDING_IDS || '').split(',').map(id => id.trim()).filter(Boolean));
 
 const telegramToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
 const telegramOwner = process.env.TELEGRAM_OWNER_ID?.trim();
@@ -811,12 +810,11 @@ async function pollTelegram() {
         const owner = user === telegramOwner;
         const input = callback ? '' : message.text?.trim() || '';
         const shopChoice = input.match(/^\/myshops\s+([a-f0-9]{16})(?:\s+([1-9]\d?))?$/);
-        const invited = owner || onboardingUsers.has(user);
         if (/^\/credentials(?:\s|$)/.test(input)) {
           const remove = () => telegram('deleteMessage', { chat_id: message.chat.id, message_id: message.message_id });
-          if (!onboarding || !invited) {
+          if (!onboarding) {
             const removed = await remove().catch(() => false);
-            await telegramReply(message.chat.id, removed ? 'Seller signup is unavailable for this account.' : 'Delete your credential message manually.');
+            await telegramReply(message.chat.id, removed ? 'Seller signup is not configured on this server.' : 'Delete your credential message manually.');
             continue;
           }
           const fields = input.split(/\s+/);
@@ -833,7 +831,7 @@ async function pollTelegram() {
           }
           continue;
         }
-        if (onboarding && invited && (input === '/connect' || shopChoice)) {
+        if (onboarding && (input === '/connect' || shopChoice || (!owner && input === '/start' && !(store.get('sellerMembership:' + user) || []).length && !(store.get('staff:' + c.shopId) || []).some(entry => entry.id === user)))) {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           try {
             if (shopChoice) await telegramReply(message.chat.id, onboarding.choose(user, shopChoice[1], shopChoice[2] && Number(shopChoice[2])));
@@ -849,7 +847,7 @@ async function pollTelegram() {
         const shopStaff = input.match(/^\/shop_staff\s+([a-f0-9-]{36})\s+([1-9]\d{0,15})\s+(viewer|packing|off)$/);
         const alertInput = input.match(/^\/shop_(alert|verify)\s+([a-f0-9-]{36})\s+([0-9]+|off)$/);
         const sellerAction = alertInput ? 'seller:' + (alertInput[1] === 'alert' ? 'alertSet' : 'alertVerify') + ':' + alertInput[2] : shopStaff ? 'seller:staff:' + shopStaff[1] : shopTracking ? 'seller:fulfill:' + shopTracking[1] : callback?.data || (stockInput ? 'seller:stageStock:' + stockInput[1] : '');
-        if (onboarding && (input === '/shops' || sellerAction.startsWith('seller:'))) {
+        if (onboarding && (input === '/shops' || (!owner && input === '/start' && (store.get('sellerMembership:' + user) || []).length) || sellerAction.startsWith('seller:'))) {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
           try { await sellerDashboard(user, message.chat.id, sellerAction, alertInput ? [alertInput[3]] : shopStaff ? shopStaff.slice(2) : shopTracking ? [shopTracking[2]] : stockInput?.slice(2)); }
