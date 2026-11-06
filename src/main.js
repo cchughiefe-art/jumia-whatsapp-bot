@@ -78,8 +78,8 @@ function stockButtons(choices) {
   }]);
 }
 
-async function readGlobalStock(variant) {
-  for await (const page of api.pages('/catalog/stock', { productSids: [variant.id], size: 10 }, 'products')) {
+async function readGlobalStock(variant, stockApi = api) {
+  for await (const page of stockApi.pages('/catalog/stock', { productSids: [variant.id], size: 10 }, 'products')) {
     const stock = page.find(item => item.sellerSku === variant.sku && item.id === variant.id);
     if (Number.isInteger(stock?.globalStock) && stock.globalStock >= 0) return stock.globalStock;
   }
@@ -514,16 +514,20 @@ async function showFeedStatus(chat, id) {
 
 
 const sellerOrderLinks = new Map();
+const sellerStockDrafts = new Map();
 
-async function sellerDashboard(user, chat, action) {
+async function sellerDashboard(user, chat, action, args = []) {
   const memberships = store.get('sellerMembership:' + user) || [];
   const shops = memberships.map(key => store.get(key)).filter(shop => shop?.owner === user);
-  const [, operation, key] = action.split(':');
+  const [, operation, key, argument] = action.split(':');
   const selection = operation === 'item' ? sellerOrderLinks.get(key) : undefined;
   if (operation === 'item' && (!selection || selection.user !== user || selection.expires <= Date.now())) {
     return telegramReply(chat, 'This order link expired. Open Recent orders again.');
   }
-  const shopId = selection?.shopId || key || (shops.length === 1 ? shops[0].id : undefined);
+  const stockLink = operation === 'confirmStock' ? sellerStockDrafts.get(user) :
+    operation === 'stockStatus' ? store.get('sellerFeed:' + key) : undefined;
+  if (operation === 'stockStatus' && stockLink?.user !== user) return telegramReply(chat, 'This update is not available to your account.');
+  const shopId = selection?.shopId || stockLink?.shopId || key || (shops.length === 1 ? shops[0].id : undefined);
   const shop = shops.find(entry => entry.id === shopId);
   if ((!operation || operation === 'shops') && shops.length !== 1) {
     return telegramReply(chat, shops.length ? 'My Jumia shops' : 'No connected shops. Send /connect to add one.',
@@ -532,9 +536,10 @@ async function sellerDashboard(user, chat, action) {
   if (!shop) return telegramReply(chat, 'This shop is not available to your account.');
   const back = [orderButton('My shops', 'seller:shops')];
   if (!operation || operation === 'shops' || operation === 'open') return telegramReply(chat, shop.name, [
-    orderButton('Recent orders', 'seller:orders:' + shop.id), ...back
+    orderButton('Recent orders', 'seller:orders:' + shop.id),
+    orderButton('Update stock', 'seller:stock:' + shop.id), ...back
   ]);
-  if (!['orders', 'item'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
+  if (!['orders', 'item', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
   const connection = store.get(shop.credentialKey);
   if (!connection?.oauth) throw new Error('Shop connection missing');
   const scopedStore = {
@@ -546,6 +551,57 @@ async function sellerDashboard(user, chat, action) {
     }
   };
   const sellerApi = new Jumia({ clientId: connection.clientId, country: c.country, shopId: shop.id }, scopedStore);
+  if (operation === 'stock') return telegramReply(chat, shop.name +
+    '\nEnter /shop_stock ' + shop.id + ' SELLER_SKU NEW_TOTAL. You will see current stock before confirming.', back);
+  if (operation === 'stageStock') {
+    const [sku, total] = args;
+    if (!sku || !/^(?:0|[1-9]\d{0,6})$/.test(total || '') || Number(total) > 1000000) {
+      return telegramReply(chat, 'Enter a whole-number stock total between 0 and 1,000,000.', back);
+    }
+    const { product, variation } = await sellerApi.variation(sku);
+    const listing = variation.businessClients?.find(entry => entry.code === c.businessClient);
+    if (!orderIdPattern.test(variation.id) || listing?.qc?.status !== 'APPROVED') {
+      return telegramReply(chat, 'This variant is not approved in the configured market.', back);
+    }
+    const current = await readGlobalStock({ id: variation.id, sku }, sellerApi);
+    if (current === undefined) return telegramReply(chat, 'Could not verify current global stock.', back);
+    if (current === Number(total)) return telegramReply(chat, shop.name + ' already shows ' + total + ' units.', back);
+    const token = randomUUID();
+    sellerStockDrafts.set(user, { token, shopId: shop.id, sku, id: variation.id, current, target: Number(total), expires: Date.now() + 120000 });
+    const photo = catalogPhoto(product, variation);
+    if (photo) await telegram('sendPhoto', { chat_id: chat, photo, caption: sku }).catch(() => {});
+    return telegramReply(chat, shop.name + '\n' + [product.name, variation.variation, sku].filter(Boolean).join(' · ') +
+      '\nGlobal stock: ' + current + ' → ' + total, [
+      orderButton('Confirm stock update', 'seller:confirmStock:' + token), ...back
+    ]);
+  }
+  if (operation === 'confirmStock') {
+    const draft = sellerStockDrafts.get(user);
+    if (!draft || draft.token !== key || draft.shopId !== shop.id || draft.expires <= Date.now()) {
+      return telegramReply(chat, 'Stock confirmation expired. Start again.', back);
+    }
+    sellerStockDrafts.delete(user);
+    const { variation } = await sellerApi.variation(draft.sku);
+    const listing = variation.businessClients?.find(entry => entry.code === c.businessClient);
+    if (variation.id !== draft.id || listing?.qc?.status !== 'APPROVED') throw new Error('Listing changed');
+    const current = await readGlobalStock(draft, sellerApi);
+    if (current !== draft.current) return telegramReply(chat, 'Current stock changed or could not be verified. Start again to review it.', back);
+    const id = await sellerApi.feed('stock', { id: draft.id, sellerSku: draft.sku, stock: draft.target });
+    if (!orderIdPattern.test(id)) throw new Error('Unexpected feed ID');
+    store.set('sellerFeed:' + id, { shopId: shop.id, user, variant: { id: draft.id, sku: draft.sku }, target: draft.target });
+    return telegramReply(chat, shop.name + '\nStock update submitted.', [
+      orderButton('Check stock update', 'seller:stockStatus:' + id), ...back
+    ]);
+  }
+  if (operation === 'stockStatus') {
+    const update = store.get('sellerFeed:' + key);
+    const feed = await sellerApi.feedStatus(key);
+    const current = feed.status === 'COMPLETED' && !Number(feed.failed) ? await readGlobalStock(update.variant, sellerApi) : undefined;
+    return telegramReply(chat, shop.name + '\nUpdate status: ' + (Number(feed.failed) ? 'Failed or partially failed' : feed.status || 'Unknown') +
+      (current === undefined ? '' : '\nGlobal stock: ' + current + ' · requested ' + update.target), [
+      orderButton('Refresh status', 'seller:stockStatus:' + key), ...back
+    ]);
+  }
   if (selection) {
     const { items } = await sellerApi.items(selection.orderId);
     if (!Array.isArray(items) || items.some(item => item.shopId && item.shopId !== shop.id)) {
@@ -608,11 +664,12 @@ async function pollTelegram() {
           } catch { await telegramReply(message.chat.id, 'Could not start onboarding. Try again shortly.'); }
           continue;
         }
-        const sellerAction = callback?.data || '';
+        const stockInput = input.match(/^\/shop_stock\s+([a-f0-9-]{36})\s+(\S+)\s+(\d+)$/i);
+        const sellerAction = callback?.data || (stockInput ? 'seller:stageStock:' + stockInput[1] : '');
         if (onboarding && (input === '/shops' || sellerAction.startsWith('seller:'))) {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          try { await sellerDashboard(user, message.chat.id, sellerAction); }
+          try { await sellerDashboard(user, message.chat.id, sellerAction, stockInput?.slice(2)); }
           catch { await telegramReply(message.chat.id, 'Could not load this shop from Jumia. Check the connection and try again.'); }
           continue;
         }
