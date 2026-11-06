@@ -63,7 +63,16 @@ export class Jumia {
   }
   orders(query = {}) { return this.pages('/orders', { country: this.c.country, shopId: this.c.shopId, ...query }, 'orders'); }
   products(query = {}) { return this.pages('/catalog/products', { shopId: this.c.shopId, size: 100, ...query }, 'products'); }
-  async items(id) { return this.request('/orders/items', { query: { orderId: id, shopId: this.c.shopId } }); }
+  async items(id) {
+    const result = await this.request('/orders/items', { query: { orderId: id, shopId: this.c.shopId } });
+    const rows = Array.isArray(result) ? result : Array.isArray(result?.orders) ? result.orders : [result];
+    const order = rows.find(row => typeof row?.orderId === 'string' && row.orderId.toLowerCase() === id.toLowerCase());
+    if (!Array.isArray(order?.items)) throw new Error('Jumia did not return items for the requested order');
+    if (this.c.shopId && order.items.some(item => item.shopId && item.shopId !== this.c.shopId)) {
+      throw new Error('Unexpected shop on order item');
+    }
+    return order;
+  }
   async variation(sku) {
     const matches = [];
     for await (const page of this.products({ sellerSku: sku })) for (const product of page) for (const variation of product.variations || []) if (variation.sellerSku === sku) matches.push({ product, variation });
