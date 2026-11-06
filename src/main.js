@@ -440,6 +440,14 @@ async function handleFulfillment(chat, action, tracking, scope) {
     } catch (error) {
       await telegramReply(chat, 'Jumia did not confirm packing. ' + error.message +
         '\nReopening the order to check the current status.', back);
+      if (['TimeoutError', 'TypeError'].includes(error.name)) {
+        for (const pause of [2000, 5000]) {
+          await delay(pause);
+          const items = await fulfillmentItems(state.order, orderApi, scope?.shopId).catch(() => []);
+          const packed = state.ids.every(id => items.some(item => item.id === id && item.trackingNumber));
+          if (packed) break;
+        }
+      }
       try { return await refresh(state.order); }
       catch { return telegramReply(chat, 'Jumia is still unavailable. Tap Refresh order to check its status before trying to pack again.', back); }
     }
