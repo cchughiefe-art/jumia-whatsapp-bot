@@ -512,6 +512,45 @@ async function showFeedStatus(chat, id) {
     ['COMPLETED', 'FAILED'].includes(status) ? startMenu : feedButtons(id));
 }
 
+
+async function sellerDashboard(user, chat, action) {
+  const memberships = store.get('sellerMembership:' + user) || [];
+  const shops = memberships.map(key => store.get(key)).filter(shop => shop?.owner === user);
+  const [, operation, shopId] = action.split(':');
+  const shop = shops.find(entry => entry.id === shopId);
+  if (!operation || operation === 'shops') {
+    return telegramReply(chat, shops.length ? 'My Jumia shops' : 'No connected shops. Send /connect to add one.',
+      shops.map(entry => orderButton(entry.name, 'seller:open:' + entry.id)));
+  }
+  if (!shop) return telegramReply(chat, 'This shop is not available to your account.');
+  const back = [orderButton('My shops', 'seller:shops')];
+  if (operation === 'open') return telegramReply(chat, shop.name, [
+    orderButton('Recent orders', 'seller:orders:' + shop.id), ...back
+  ]);
+  if (operation !== 'orders') return telegramReply(chat, 'Unknown shop action.', back);
+  const connection = store.get(shop.credentialKey);
+  if (!connection?.oauth) throw new Error('Shop connection missing');
+  const scopedStore = {
+    get: key => key === 'oauth' ? store.get(shop.credentialKey)?.oauth : undefined,
+    set: (key, value) => {
+      if (key !== 'oauth') throw new Error('Unexpected credential field');
+      const current = store.get(shop.credentialKey);
+      store.set(shop.credentialKey, { ...current, oauth: value });
+    }
+  };
+  const sellerApi = new Jumia({ clientId: connection.clientId, country: c.country, shopId: shop.id }, scopedStore);
+  const end = Date.now();
+  const orders = [];
+  for await (const page of sellerApi.orders({ size: 10, sort: 'DESC',
+    createdAfter: apiDate(end - 7 * 86400000), createdBefore: apiDate(end) })) {
+    orders.push(...page.filter(order => order.shopId === shop.id));
+    if (orders.length >= 10) break;
+  }
+  return telegramReply(chat, shop.name + '\n\n' + (orders.slice(0, 10).map(order =>
+    'Order ' + (order.number || order.id) + ' · ' + (order.status || 'Status unavailable')).join('\n') ||
+    'No shop-verified orders found in the last seven days.'), back);
+}
+
 async function pollTelegram() {
   let offset;
   while (!telegramStop.signal.aborted) {
@@ -537,6 +576,14 @@ async function pollTelegram() {
                 [[{ text: 'Connect Jumia', url: onboarding.begin(user) }]]);
             }
           } catch { await telegramReply(message.chat.id, 'Could not start onboarding. Try again shortly.'); }
+          continue;
+        }
+        const sellerAction = callback?.data || '';
+        if (onboarding && (input === '/shops' || sellerAction.startsWith('seller:'))) {
+          if (!store.acceptMessage('telegram:' + update.update_id)) continue;
+          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+          try { await sellerDashboard(user, message.chat.id, sellerAction); }
+          catch { await telegramReply(message.chat.id, 'Could not load this shop from Jumia. Check the connection and try again.'); }
           continue;
         }
         const role = c.shopId && (store.get('staff:' + c.shopId) || []).find(entry => entry.id === user)?.role;
