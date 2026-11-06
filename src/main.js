@@ -257,7 +257,7 @@ async function showPendingOrder(chat, id) {
     item.quantity == null ? null : 'Qty ' + item.quantity,
     money(item.paidPriceLocal || item.paidPrice)
   ].filter(Boolean).join(' · '));
-  if (fulfillment?.chat === String(chat)) fulfillment = undefined;
+  fulfillmentSessions.delete(String(chat));
   const buttons = [orderButton('Back to Pending Orders', 'orders:pending')];
   if (pendingUnpacked(items).length) buttons.unshift(orderButton('Choose drop-off centre', 'pack:' + id));
   if (items.some(item => item.status === 'PENDING' && item.trackingNumber)) buttons.unshift(orderButton('Mark Ready to Ship', 'ready:' + id));
@@ -267,7 +267,7 @@ async function showPendingOrder(chat, id) {
 }
 
 
-let fulfillment;
+const fulfillmentSessions = new Map();
 
 function orderButton(text, data) {
   return [{ text: Array.from(text).slice(0, 70).join(''), callback_data: data }];
@@ -344,8 +344,9 @@ async function handleFulfillment(chat, action, tracking, scope) {
     if (step === 'pack') {
       const eligible = pendingUnpacked(items);
       if (!eligible.length) return refresh(key);
-      fulfillment = { ...state, step: 'selectItems', eligible, selected: new Set(eligible.map(item => item.id)) };
-      return showPackageSelection(chat, fulfillment, button);
+      const selection = { ...state, step: 'selectItems', eligible, selected: new Set(eligible.map(item => item.id)) };
+      fulfillmentSessions.set(String(chat), selection);
+      return showPackageSelection(chat, selection, button);
 
     }
     const status = step === 'ready' ? 'PENDING' : 'READY_TO_SHIP';
@@ -357,11 +358,12 @@ async function handleFulfillment(chat, action, tracking, scope) {
       groups.set(item.trackingNumber, group);
     }
     if (!groups.size) return refresh(key);
-    fulfillment = { ...state, step, groups: [...groups] };
+    const selection = { ...state, step, groups: [...groups] };
+    fulfillmentSessions.set(String(chat), selection);
     return telegramReply(chat, step === 'ready' ? 'Choose the package to mark Ready to Ship.' : 'Choose the package label to download.',
-      fulfillment.groups.map(([number], i) => button(number, 'package:' + state.id + ':' + i)));
+      selection.groups.map(([number], i) => button(number, 'package:' + state.id + ':' + i)));
   }
-  const state = fulfillment;
+  const state = fulfillmentSessions.get(String(chat));
   if (!state || state.chat !== String(chat) || state.shopId !== scope?.shopId || state.id !== key || Date.now() >= state.expires) {
     return telegramReply(chat, 'This fulfillment selection expired. Reopen the order.');
   }
@@ -417,7 +419,7 @@ async function handleFulfillment(chat, action, tracking, scope) {
       [button('Confirm Ready to Ship', 'submitReady:' + state.id), ...back]);
   }
   if (step === 'submitPack' && state.step === 'confirmPack') {
-    fulfillment = undefined;
+    fulfillmentSessions.delete(String(chat));
     const fresh = pendingUnpacked(await fulfillmentItems(state.order, orderApi, scope?.shopId));
     if (!state.ids.every(id => fresh.some(item => item.id === id))) throw new Error('Order items changed. Refresh the order.');
     if (!scope) rememberFulfillment(state.order);
@@ -431,7 +433,7 @@ async function handleFulfillment(chat, action, tracking, scope) {
       : 'Jumia did not confirm every item as packed. Refresh the order to see what changed.', back);
   }
   if (step === 'submitReady' && state.step === 'confirmReady') {
-    fulfillment = undefined;
+    fulfillmentSessions.delete(String(chat));
     const fresh = await fulfillmentItems(state.order, orderApi, scope?.shopId);
     if (!state.ids.every(id => fresh.some(item => item.id === id && item.status === 'PENDING' && item.trackingNumber === state.number))) {
       throw new Error('Package status changed. Refresh the order.');
@@ -522,7 +524,7 @@ const sellerStockDrafts = new Map();
 
 async function sellerDashboard(user, chat, action, args = []) {
   const memberships = store.get('sellerMembership:' + user) || [];
-  const shops = memberships.map(key => store.get(key)).filter(shop => shop?.owner === user);
+  const shops = memberships.map(key => store.get(key)).filter(shop => shop && (shop.owner === user || ['viewer', 'packing'].includes(shop.staff?.[user])));
   const [, operation, key, argument] = action.split(':');
   const selection = ['item', 'fulfill'].includes(operation) ? sellerOrderLinks.get(key) : undefined;
   if (['item', 'fulfill'].includes(operation) && (!selection || selection.user !== user || selection.expires <= Date.now())) {
@@ -539,9 +541,27 @@ async function sellerDashboard(user, chat, action, args = []) {
   }
   if (!shop) return telegramReply(chat, 'This shop is not available to your account.');
   const back = [orderButton('My shops', 'seller:shops')];
-  if (!operation || operation === 'shops' || operation === 'open') return telegramReply(chat, shop.name, [
+  const role = shop.owner === user ? 'owner' : shop.staff[user];
+  if (operation === 'fulfill' && role === 'viewer') return telegramReply(chat, 'Your role is view-only.', back);
+  if (['staff', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation) && role !== 'owner') return telegramReply(chat, 'Only the shop owner can do that.', back);
+  if (operation === 'staff') {
+    const [id, access] = args;
+    if (id === user || !/^[1-9]\\d{0,15}$/.test(id || '') || !['viewer', 'packing', 'off'].includes(access)) return telegramReply(chat, 'Invalid staff assignment.', back);
+    store.transaction(() => {
+      const key = 'sellerShop:' + shop.id.toLowerCase();
+      const staff = { ...shop.staff };
+      if (access === 'off') delete staff[id];
+      else staff[id] = access;
+      store.set(key, { ...shop, staff });
+      const links = (store.get('sellerMembership:' + id) || []).filter(link => link !== key);
+      store.set('sellerMembership:' + id, access === 'off' ? links : [...links, key]);
+    });
+    fulfillmentSessions.delete(id);
+    return telegramReply(chat, shop.name + ' · Staff access ' + (access === 'off' ? 'removed' : 'saved: ' + access), back);
+  }
+  if (!operation || operation === 'shops' || operation === 'open') return telegramReply(chat, shop.name + (role === 'owner' ? '\nManage staff: /shop_staff ' + shop.id + ' TELEGRAM_ID viewer|packing|off' : ''), [
     orderButton('Recent orders', 'seller:orders:' + shop.id),
-    orderButton('Update stock', 'seller:stock:' + shop.id), ...back
+    ...(role === 'owner' ? [orderButton('Update stock', 'seller:stock:' + shop.id)] : []), ...back
   ]);
   if (!['orders', 'item', 'fulfill', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
   const connection = store.get(shop.credentialKey);
@@ -634,9 +654,9 @@ async function sellerDashboard(user, chat, action, args = []) {
     ].filter(Boolean).join(' · '));
     return telegramReply(chat, shop.name + '\nOrder ' + selection.number + '\n\n' +
       (lines.join('\n') || 'No items returned.'), [
-        ...(pendingUnpacked(items).length ? [scopedButton('Choose drop-off centre', 'pack:' + selection.orderId)] : []),
-        ...(items.some(item => item.status === 'PENDING' && item.trackingNumber) ? [scopedButton('Mark Ready to Ship', 'ready:' + selection.orderId)] : []),
-        ...(items.some(item => item.status === 'READY_TO_SHIP' && item.trackingNumber) ? [scopedButton('Get shipping label', 'label:' + selection.orderId)] : []),
+        ...(role !== 'viewer' && pendingUnpacked(items).length ? [scopedButton('Choose drop-off centre', 'pack:' + selection.orderId)] : []),
+        ...(role !== 'viewer' && items.some(item => item.status === 'PENDING' && item.trackingNumber) ? [scopedButton('Mark Ready to Ship', 'ready:' + selection.orderId)] : []),
+        ...(role !== 'viewer' && items.some(item => item.status === 'READY_TO_SHIP' && item.trackingNumber) ? [scopedButton('Get shipping label', 'label:' + selection.orderId)] : []),
         orderButton('Recent orders', 'seller:orders:' + shop.id), ...back
       ]);
   }
@@ -690,11 +710,12 @@ async function pollTelegram() {
         }
         const stockInput = input.match(/^\/shop_stock\s+([a-f0-9-]{36})\s+(\S+)\s+(\d+)$/i);
         const shopTracking = input.match(/^\/shop_tracking\s+([a-f0-9-]{36})\s+([A-Za-z0-9._-]{1,100})$/);
-        const sellerAction = shopTracking ? 'seller:fulfill:' + shopTracking[1] : callback?.data || (stockInput ? 'seller:stageStock:' + stockInput[1] : '');
+        const shopStaff = input.match(/^\/shop_staff\s+([a-f0-9-]{36})\s+([1-9]\d{0,15})\s+(viewer|packing|off)$/);
+        const sellerAction = shopStaff ? 'seller:staff:' + shopStaff[1] : shopTracking ? 'seller:fulfill:' + shopTracking[1] : callback?.data || (stockInput ? 'seller:stageStock:' + stockInput[1] : '');
         if (onboarding && (input === '/shops' || sellerAction.startsWith('seller:'))) {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          try { await sellerDashboard(user, message.chat.id, sellerAction, shopTracking ? [shopTracking[2]] : stockInput?.slice(2)); }
+          try { await sellerDashboard(user, message.chat.id, sellerAction, shopStaff ? shopStaff.slice(2) : shopTracking ? [shopTracking[2]] : stockInput?.slice(2)); }
           catch { await telegramReply(message.chat.id, 'Could not load this shop from Jumia. Check the connection and try again.'); }
           continue;
         }
@@ -738,7 +759,7 @@ async function pollTelegram() {
             const next = staff.filter(entry => entry.id !== id);
             if (operation === 'add') next.push({ id, role });
             store.set('staff:' + c.shopId, next);
-            if (fulfillment?.chat === id) fulfillment = undefined;
+            fulfillmentSessions.delete(id);
             await telegramReply(message.chat.id, operation === 'add' ? 'Staff role saved: ' + role : 'Staff access removed.');
           } else {
             await telegramReply(message.chat.id, 'Seller setup · ' + c.country + '\nShop: ' + (c.shopId || 'Set JUMIA_SHOP_ID to enable staff') +
@@ -760,7 +781,7 @@ async function pollTelegram() {
         if (['home:health', 'home:menu'].includes(action) || (!callback && /^\/(start|menu)(?:@\w+)?(?:\s|$)/.test(message.text?.trim() || ''))) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
           stockFlow = undefined;
-          fulfillment = undefined;
+          fulfillmentSessions.delete(String(message.chat.id));
           const health = monitor.health;
           const lastCheck = health.lastSuccess
             ? new Intl.DateTimeFormat('en-NG', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Lagos' }).format(new Date(health.lastSuccess))
@@ -780,6 +801,7 @@ async function pollTelegram() {
         const tracking = !callback && message.text?.trim().match(/^\/tracking\s+(.+)$/);
         if (/^(pack|ready|label|toggleItem|chooseProvider|provider|package|submitPack|submitReady):/.test(action) || tracking) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+          const fulfillment = fulfillmentSessions.get(String(message.chat.id));
           const order = fulfillment?.order || action.split(':')[1];
           try { await handleFulfillment(message.chat.id, tracking ? 'tracking:' + fulfillment?.id : action, tracking?.[1]); }
           catch (error) {
