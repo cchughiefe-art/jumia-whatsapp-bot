@@ -59,7 +59,8 @@ const startMenu = [
    { text: '🚚 Ready to ship', callback_data: 'orders:ready' }],
   [{ text: '✏️ Update stock', callback_data: 'stock:start' },
    { text: '🔎 Latest update', callback_data: 'feed:latest' }],
-  [{ text: '🩺 Connection status', callback_data: 'home:health' }]
+  [{ text: '↪️ Resume fulfillment', callback_data: 'orders:resume' },
+   { text: '🩺 Connection status', callback_data: 'home:health' }]
 ];
 const homeButton = [{ text: '🏠 Dashboard', callback_data: 'home:menu' }];
 const homeText = '🏪 Jumia Seller Dashboard\n\nChoose what you want to do below. New order alerts arrive on WhatsApp.\n\nType /help for the full command list.';
@@ -292,6 +293,7 @@ async function handleFulfillment(chat, action, tracking) {
     fulfillment = undefined;
     const fresh = pendingUnpacked(await fulfillmentItems(state.order));
     if (!state.ids.every(id => fresh.some(item => item.id === id))) throw new Error('Order items changed. Refresh the order.');
+    store.set('telegramFulfillmentOrder', state.order);
     const result = await api.request('/v2/orders/pack', { method: 'POST', body: { packages: [{
       orderItems: state.ids, shipmentProviderId: state.provider.id,
       ...(state.tracking ? { trackingCode: state.tracking } : {})
@@ -307,6 +309,7 @@ async function handleFulfillment(chat, action, tracking) {
     if (!state.ids.every(id => fresh.some(item => item.id === id && item.status === 'PENDING' && item.trackingNumber === state.number))) {
       throw new Error('Package status changed. Refresh the order.');
     }
+    store.set('telegramFulfillmentOrder', state.order);
     const result = await api.request('/orders/ready-to-ship', { method: 'POST', body: { orderItemIds: state.ids } });
     const confirmed = result.success?.packages?.flatMap(entry => entry.orderItemIds || entry.orderItems || []) || [];
     return telegramReply(chat, state.ids.every(id => confirmed.includes(id)) && !result.error?.orderItems?.length
@@ -390,10 +393,15 @@ async function pollTelegram() {
           }
           continue;
         }
-        if (action === 'orders:ready' || callback?.data === 'orders:pending' || callback?.data?.startsWith('order:') || (!callback && message.text?.trim() === '/pending')) {
+        if (action === 'orders:resume' || action === 'orders:ready' || callback?.data === 'orders:pending' || callback?.data?.startsWith('order:') || (!callback && message.text?.trim() === '/pending')) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
           try {
             if (callback?.data?.startsWith('order:')) await showPendingOrder(message.chat.id, callback.data.slice(6));
+            else if (action === 'orders:resume') {
+              const id = store.get('telegramFulfillmentOrder');
+              if (id && orderIdPattern.test(id)) await showPendingOrder(message.chat.id, id);
+              else await pendingOrders(message.chat.id);
+            }
             else await pendingOrders(message.chat.id, action === 'orders:ready' ? 'READY_TO_SHIP' : 'PENDING');
           } catch (error) {
             await telegramReply(message.chat.id, 'Could not load orders: ' + String(error.message).slice(0, 500), startMenu);
@@ -461,6 +469,25 @@ let commands;
 const wa = new WhatsApp(c, store, (owner, text) => telegramEnabled ? null : commands.handle(owner, text));
 const monitor = new Monitor(api, store, c, sendWhatsAppNotice);
 commands = new Commands(api, store, c, monitor);
+async function deliverTelegramNotices() {
+  const notices = store.db.prepare("SELECT id, text FROM outbox WHERE text LIKE 'Jumia feed %' ORDER BY id LIMIT 20").all();
+  for (const notice of notices) {
+    const id = notice.text.match(/^Jumia feed ([a-f0-9-]{36}):/i)?.[1];
+    if (!id || !orderIdPattern.test(id)) continue;
+    const text = notice.text.split('\nUse !j feed ')[0];
+    await telegramReply(telegramOwner, text, feedButtons(id));
+    store.ack(notice.id);
+  }
+}
+
+async function deliverOrderNotices() {
+  const notices = store.db.prepare("SELECT id, text FROM outbox WHERE text NOT LIKE 'Jumia feed %' ORDER BY id LIMIT 20").all();
+  for (const notice of notices) {
+    await sendWhatsAppNotice(notice.text);
+    store.ack(notice.id);
+  }
+}
+
 const heartbeat = setInterval(() => { if (!store.heartbeat()) { console.error('Lost database lease'); shutdown(1); } }, 30000);
 let stopped = false, timer, running = Promise.resolve();
 async function tick() {
@@ -468,7 +495,14 @@ async function tick() {
   running = (async () => {
     try { await monitor.scan(); } catch (e) { console.error('Order polling failed:', e.message); }
     try { await monitor.checkFeeds(); } catch (e) { console.error('Feed polling failed:', e.message); }
-    if (wa.online) try { await monitor.deliver(); } catch { console.error('Order alert delivery deferred'); }
+    if (telegramEnabled) {
+      await Promise.all([
+        deliverTelegramNotices().catch(() => console.error('Telegram update result delivery deferred')),
+        wa.online ? deliverOrderNotices().catch(() => console.error('WhatsApp order alert delivery deferred')) : undefined
+      ]);
+    } else if (wa.online) {
+      try { await monitor.deliver(); } catch { console.error('Order alert delivery deferred'); }
+    }
   })();
   await running;
   if (!stopped) timer = setTimeout(tick, c.pollSeconds * 1000);
