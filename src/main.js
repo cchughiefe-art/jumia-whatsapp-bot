@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomInt, createHash } from 'node:crypto';
 import { createOnboarding } from './onboarding.js';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
@@ -522,6 +522,126 @@ async function showFeedStatus(chat, id) {
 const sellerOrderLinks = new Map();
 const sellerStockDrafts = new Map();
 
+const alertCodeHash = (shopId, code) => createHash('sha256').update(shopId + ':' + code).digest('hex');
+const sellerTokenQueues = new Map();
+
+function sellerShopApi(shop) {
+  const connection = store.get(shop.credentialKey);
+  if (!connection?.oauth) throw new Error('Shop connection missing');
+  const scopedStore = {
+    get: key => key === 'oauth' ? store.get(shop.credentialKey)?.oauth : undefined,
+    set: (key, value) => {
+      if (key !== 'oauth') throw new Error('Unexpected credential field');
+      const current = store.get(shop.credentialKey);
+      store.set(shop.credentialKey, { ...current, oauth: value });
+    }
+  };
+  const client = new Jumia({ clientId: connection.clientId, country: c.country, shopId: shop.id }, scopedStore);
+  const token = client.token.bind(client);
+  client.token = force => {
+    const previous = sellerTokenQueues.get(shop.credentialKey) || Promise.resolve();
+    const current = previous.catch(() => {}).then(() => token(force));
+    sellerTokenQueues.set(shop.credentialKey, current);
+    return current.finally(() => {
+      if (sellerTokenQueues.get(shop.credentialKey) === current) sellerTokenQueues.delete(shop.credentialKey);
+    });
+  };
+  return client;
+}
+
+async function configureSellerAlerts(chat, shop, operation, input) {
+  const key = 'sellerAlert:' + shop.id;
+  const prior = store.get(key) || {};
+  if (operation === 'alerts') {
+    const state = prior.jid ? 'Verified number ending ' + prior.jid.split('@')[0].slice(-4) : 'No verified number';
+    return telegramReply(chat, shop.name + '\n' + state +
+      '\n\nSet your number: /shop_alert ' + shop.id + ' PHONE\nUse international digits, then enter the code sent to WhatsApp.');
+  }
+  if (operation === 'alertVerify') {
+    if (!prior.challenge || prior.challenge.expires <= Date.now() || prior.challenge.attempts >= 5) {
+      return telegramReply(chat, 'Verification expired. Request a new code.');
+    }
+    if (alertCodeHash(shop.id, input) !== prior.challenge.hash) {
+      prior.challenge.attempts++;
+      store.set(key, prior);
+      return telegramReply(chat, 'Incorrect verification code.');
+    }
+    store.transaction(() => {
+      store.set(key, { jid: prior.challenge.jid, cursor: Date.now() });
+      const active = store.get('sellerAlertShops') || [];
+      store.set('sellerAlertShops', [...new Set([...active, shop.id])]);
+    });
+    return telegramReply(chat, shop.name + ' · WhatsApp destination verified. Alerts apply to new orders.');
+  }
+  if (input === 'off') {
+    store.transaction(() => {
+      store.remove(key);
+      store.set('sellerAlertShops', (store.get('sellerAlertShops') || []).filter(id => id !== shop.id));
+    });
+    return telegramReply(chat, shop.name + ' · WhatsApp alerts disabled.');
+  }
+  if (!/^[1-9]\d{7,14}$/.test(input || '')) return telegramReply(chat, 'Use international digits without + or spaces.');
+  if (!wa.online) return telegramReply(chat, 'WhatsApp is offline. Try again later.');
+  const now = Date.now();
+  const limits = store.get('sellerAlertCodeLimits') || {};
+  const recent = Object.fromEntries(Object.entries(limits).filter(([, time]) => time > now - 60000));
+  if (recent[shop.id] || recent[input] || Object.keys(recent).length >= 40) return telegramReply(chat, 'Wait a minute before requesting another code.');
+  store.set('sellerAlertCodeLimits', { ...recent, [shop.id]: now, [input]: now });
+  const code = String(randomInt(100000, 1000000));
+  const jid = input + '@s.whatsapp.net';
+  await wa.send('Your Jumia seller alert verification code is ' + code + '. If you did not request this, ignore it.', jid);
+  store.set(key, { ...(store.get(key) || {}), challenge: { jid, hash: alertCodeHash(shop.id, code), expires: now + 300000, attempts: 0 } });
+  return telegramReply(chat, 'Enter the WhatsApp code with /shop_verify ' + shop.id + ' CODE');
+}
+
+async function scanSellerAlerts() {
+  for (const id of store.get('sellerAlertShops') || []) {
+    if (!wa.online) return;
+    const shop = store.get('sellerShop:' + id);
+    const key = 'sellerAlert:' + id;
+    const setting = store.get(key);
+    if (!shop || !setting?.jid) continue;
+    try {
+      const client = sellerShopApi(shop);
+      const end = Date.now();
+      const start = Math.max(setting.cursor - 120000, end - 7 * 86400000);
+      for await (const page of client.orders({ size: 25, sort: 'ASC', createdAfter: apiDate(start), createdBefore: apiDate(end) })) {
+        for (const order of page) {
+          if (order.shopId !== id || !orderIdPattern.test(order.id)) continue;
+          const seen = 'sellerAlertSent:' + id + ':' + order.id;
+          if (store.get(seen)) continue;
+          const created = Date.parse(order.createdAt);
+          if (!Number.isFinite(created) || created < (setting.enabledAt || setting.cursor)) continue;
+          const { items } = await client.items(order.id);
+          if (!Array.isArray(items) || !items.length || items.some(item => item.shopId && item.shopId !== id)) {
+            throw new Error('Order items not ready or shop mismatch');
+          }
+          const latest = store.get(key);
+          if (latest?.jid !== setting.jid || latest.cursor !== setting.cursor) break;
+          const lines = items.map(item => [item.product?.name || 'Unnamed item', item.product?.variation,
+            item.product?.sellerSku, item.quantity == null ? null : 'Qty ' + item.quantity,
+            money(item.paidPriceLocal || item.paidPrice)].filter(Boolean).join(' · '));
+          await wa.send('New Jumia order · ' + shop.name + '\nOrder ' + (order.number || order.id) + '\n\n' + lines.join('\n'), setting.jid);
+          store.set(seen, true);
+          const photos = new Map();
+          for (const item of items) {
+            const photo = jumiaPhoto(item.product?.imageUrl);
+            if (photo) photos.set(item.product?.sellerSku || photo, { photo, caption: [shop.name, item.product?.name, item.product?.sellerSku].filter(Boolean).join(' · ').slice(0, 500) });
+          }
+          for (const { photo, caption } of photos.values()) {
+            if (store.get(key)?.jid !== setting.jid) break;
+            await wa.sendPhoto(photo, caption, setting.jid).catch(() => console.error('Seller order photo delivery failed'));
+          }
+        }
+      }
+      const latest = store.get(key);
+      if (latest?.jid === setting.jid && latest.cursor === setting.cursor) {
+        store.set(key, { ...latest, cursor: end, enabledAt: setting.enabledAt || setting.cursor });
+      }
+    } catch { console.error('Connected seller order alert scan deferred'); }
+  }
+}
+
 async function sellerDashboard(user, chat, action, args = []) {
   const memberships = store.get('sellerMembership:' + user) || [];
   const shops = memberships.map(key => store.get(key)).filter(shop => shop && (shop.owner === user || ['viewer', 'packing'].includes(shop.staff?.[user])));
@@ -544,6 +664,10 @@ async function sellerDashboard(user, chat, action, args = []) {
   const role = shop.owner === user ? 'owner' : shop.staff[user];
   if (operation === 'fulfill' && role === 'viewer') return telegramReply(chat, 'Your role is view-only.', back);
   if (['staff', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation) && role !== 'owner') return telegramReply(chat, 'Only the shop owner can do that.', back);
+  if (['alerts', 'alertSet', 'alertVerify'].includes(operation)) {
+    if (role !== 'owner') return telegramReply(chat, 'Only the shop owner can manage alerts.', back);
+    return configureSellerAlerts(chat, shop, operation, args[0]);
+  }
   if (operation === 'staff') {
     const [id, access] = args;
     if (id === user || !/^[1-9]\\d{0,15}$/.test(id || '') || !['viewer', 'packing', 'off'].includes(access)) return telegramReply(chat, 'Invalid staff assignment.', back);
@@ -561,20 +685,10 @@ async function sellerDashboard(user, chat, action, args = []) {
   }
   if (!operation || operation === 'shops' || operation === 'open') return telegramReply(chat, shop.name + (role === 'owner' ? '\nManage staff: /shop_staff ' + shop.id + ' TELEGRAM_ID viewer|packing|off' : ''), [
     orderButton('Recent orders', 'seller:orders:' + shop.id),
-    ...(role === 'owner' ? [orderButton('Update stock', 'seller:stock:' + shop.id)] : []), ...back
+    ...(role === 'owner' ? [orderButton('Update stock', 'seller:stock:' + shop.id), orderButton('WhatsApp alerts', 'seller:alerts:' + shop.id)] : []), ...back
   ]);
   if (!['orders', 'item', 'fulfill', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
-  const connection = store.get(shop.credentialKey);
-  if (!connection?.oauth) throw new Error('Shop connection missing');
-  const scopedStore = {
-    get: key => key === 'oauth' ? store.get(shop.credentialKey)?.oauth : undefined,
-    set: (key, value) => {
-      if (key !== 'oauth') throw new Error('Unexpected credential field');
-      const current = store.get(shop.credentialKey);
-      store.set(shop.credentialKey, { ...current, oauth: value });
-    }
-  };
-  const sellerApi = new Jumia({ clientId: connection.clientId, country: c.country, shopId: shop.id }, scopedStore);
+  const sellerApi = sellerShopApi(shop);
   if (operation === 'stock') return telegramReply(chat, shop.name +
     '\nEnter /shop_stock ' + shop.id + ' SELLER_SKU NEW_TOTAL. You will see current stock before confirming.', back);
   if (operation === 'stageStock') {
@@ -711,11 +825,12 @@ async function pollTelegram() {
         const stockInput = input.match(/^\/shop_stock\s+([a-f0-9-]{36})\s+(\S+)\s+(\d+)$/i);
         const shopTracking = input.match(/^\/shop_tracking\s+([a-f0-9-]{36})\s+([A-Za-z0-9._-]{1,100})$/);
         const shopStaff = input.match(/^\/shop_staff\s+([a-f0-9-]{36})\s+([1-9]\d{0,15})\s+(viewer|packing|off)$/);
-        const sellerAction = shopStaff ? 'seller:staff:' + shopStaff[1] : shopTracking ? 'seller:fulfill:' + shopTracking[1] : callback?.data || (stockInput ? 'seller:stageStock:' + stockInput[1] : '');
+        const alertInput = input.match(/^\/shop_(alert|verify)\s+([a-f0-9-]{36})\s+([0-9]+|off)$/);
+        const sellerAction = alertInput ? 'seller:' + (alertInput[1] === 'alert' ? 'alertSet' : 'alertVerify') + ':' + alertInput[2] : shopStaff ? 'seller:staff:' + shopStaff[1] : shopTracking ? 'seller:fulfill:' + shopTracking[1] : callback?.data || (stockInput ? 'seller:stageStock:' + stockInput[1] : '');
         if (onboarding && (input === '/shops' || sellerAction.startsWith('seller:'))) {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          try { await sellerDashboard(user, message.chat.id, sellerAction, shopStaff ? shopStaff.slice(2) : shopTracking ? [shopTracking[2]] : stockInput?.slice(2)); }
+          try { await sellerDashboard(user, message.chat.id, sellerAction, alertInput ? [alertInput[3]] : shopStaff ? shopStaff.slice(2) : shopTracking ? [shopTracking[2]] : stockInput?.slice(2)); }
           catch { await telegramReply(message.chat.id, 'Could not load this shop from Jumia. Check the connection and try again.'); }
           continue;
         }
@@ -969,7 +1084,10 @@ async function tick() {
       try { await monitor.deliver(); } catch { console.error('Order alert delivery deferred'); }
     }
     if (wa.online) await deliverOrderPhotos().catch(() => console.error('WhatsApp photo delivery deferred'));
-    if (telegramEnabled) await scanStockWatches();
+    if (telegramEnabled) {
+      await scanSellerAlerts();
+      await scanStockWatches();
+    }
   })();
   await running;
   if (!stopped) timer = setTimeout(tick, c.pollSeconds * 1000);
