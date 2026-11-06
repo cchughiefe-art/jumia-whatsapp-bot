@@ -34,9 +34,9 @@ export class Jumia {
     try { return await this.refreshing; } finally { this.refreshing = null; }
   }
   async request(path, { method = 'GET', query = {}, body } = {}) {
-    if (!/^\/(orders(?:\/items|\/shipment-providers)?|shops|catalog\/(?:products|stock)|feeds\/(?:[a-zA-Z0-9-]+|products\/(?:stock|price|status)))$/.test(path)) throw new Error('Endpoint not allowlisted');
+    if (!/^\/(orders(?:\/items|\/shipment-providers|\/ready-to-ship|\/print-labels)?|v2\/orders\/pack|shops|catalog\/(?:products|stock)|feeds\/(?:[a-zA-Z0-9-]+|products\/(?:stock|price|status)))$/.test(path)) throw new Error('Endpoint not allowlisted');
     const url = new URL(path, 'https://vendor-api.jumia.com');
-    for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== '') url.searchParams.set(k, v);
+    for (const [k, v] of Object.entries(query)) for (const value of Array.isArray(v) ? v : [v]) if (value !== undefined && value !== '') url.searchParams.append(k, value);
     let token = await this.token();
     for (let attempt = 0; attempt < 4; attempt++) {
       const r = await this.limited(() => this.fetch(url, { method, headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000), redirect: 'error' }));
