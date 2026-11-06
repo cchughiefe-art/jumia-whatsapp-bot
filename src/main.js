@@ -60,7 +60,9 @@ const startMenu = [
   [{ text: '✏️ Update stock', callback_data: 'stock:start' },
    { text: '🔎 Latest update', callback_data: 'feed:latest' }],
   [{ text: '↪️ Resume fulfillment', callback_data: 'orders:resume' },
-   { text: '🩺 Connection status', callback_data: 'home:health' }]
+   { text: '🩺 Connection status', callback_data: 'home:health' }],
+  [{ text: '📋 Activity', callback_data: 'home:activity' },
+   { text: '₦ Profit calculator', callback_data: 'home:profit' }]
 ];
 const homeButton = [{ text: '🏠 Dashboard', callback_data: 'home:menu' }];
 const homeText = '🏪 Jumia Seller Dashboard\n\nChoose what you want to do below. New order alerts arrive on WhatsApp.\n\nType /help for the full command list.';
@@ -402,10 +404,38 @@ async function handleFulfillment(chat, action, tracking) {
 }
 
 
+function recordFeedActivity(id, status, sku) {
+  const history = store.get('telegramFeedActivity') || [];
+  const previous = history.find(entry => entry.id === id);
+  store.set('telegramFeedActivity', [{
+    id, status, sku: sku || previous?.sku, updatedAt: Date.now()
+  }, ...history.filter(entry => entry.id !== id)].slice(0, 50));
+}
+
+async function showActivity(chat) {
+  const history = (store.get('telegramFeedActivity') || []).slice(0, 8);
+  return telegramReply(chat, history.length ? 'Recent Jumia updates. Tap one for details.' : 'No recorded updates yet.',
+    history.map(entry => orderButton(entry.status + ' · ' + (entry.sku || entry.id), 'feed:' + entry.id)));
+}
+
+function calculateProfit(input) {
+  const fields = input?.split(/\s+/) || [];
+  if (fields.length !== 5 || fields.some(value => !/^\d{1,9}(?:\.\d{1,2})?$/.test(value))) {
+    return 'Send /profit SELL_PRICE COST PACKAGING COMMISSION_PERCENT FIXED_FEE\nExample: /profit 6500 2000 266.67 16 1000\nUse naira amounts and your verified category fees.';
+  }
+  const [price, cost, packaging, commission, fixedFee] = fields.map(Number);
+  if (commission >= 100) return 'Commission must be below 100%.';
+  const net = price * (1 - commission / 100) - cost - packaging - fixedFee;
+  const target = Math.ceil((2000 + cost + packaging + fixedFee) / (1 - commission / 100));
+  return 'Estimated profit: ₦' + net.toFixed(2) + '\nMinimum whole-naira price for ₦2,000 profit: ₦' + target +
+    '\nCalculated using the fees you entered.';
+}
+
 function rememberTelegramFeed(reply, stockUpdate) {
   const id = reply?.match(/Feed: ([a-f0-9-]{36})/i)?.[1];
   if (id && orderIdPattern.test(id)) {
     store.set('telegramLatestFeed', id);
+    recordFeedActivity(id, 'Submitted', stockUpdate?.variant.sku);
     if (stockUpdate) store.set('stockFeed:' + id, stockUpdate);
     return id;
   }
@@ -456,6 +486,13 @@ async function pollTelegram() {
             String(message.chat.id) !== telegramOwner) continue;
         if (!store.acceptMessage('telegram:' + update.update_id)) continue;
         const action = callback?.data || '';
+        const profit = !callback && message.text?.trim().match(/^\/profit(?:\s+(.+))?$/);
+        if (['home:activity', 'home:profit'].includes(action) || profit) {
+          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+          if (action === 'home:activity') await showActivity(message.chat.id);
+          else await telegramReply(message.chat.id, calculateProfit(profit?.[1]));
+          continue;
+        }
         const orderSearch = !callback && message.text?.trim().match(/^\/find_order\s+([a-z0-9-]{1,36})$/i);
         const orderPage = action.match(/^orders:page:(PENDING|READY_TO_SHIP):(\d{1,5})$/);
         if (['home:health', 'home:menu'].includes(action) || (!callback && /^\/(start|menu)(?:@\w+)?(?:\s|$)/.test(message.text?.trim() || ''))) {
@@ -603,6 +640,7 @@ async function deliverTelegramNotices() {
     if (!id || !orderIdPattern.test(id)) continue;
     const text = notice.text.split('\nUse !j feed ')[0];
     const readback = /^Jumia feed [^:]+: COMPLETED\n/.test(text) ? await stockReadback(id) : '';
+    recordFeedActivity(id, /^Jumia feed [^:]+: COMPLETED\n/.test(text) ? 'Completed' : 'Failed');
     await telegramReply(telegramOwner, text + readback, feedButtons(id));
     store.ack(notice.id);
   }
