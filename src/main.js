@@ -103,6 +103,10 @@ async function handleStock(message, action) {
     const variant = stockFlow.matches[Number(choice)];
     if (!variant) return;
     Object.assign(stockFlow, { variant, step: 'quantity' });
+    if (variant.photo) {
+      try { await telegram('sendPhoto', { chat_id: chat, photo: variant.photo, caption: 'Listing photo · ' + variant.sku.slice(0, 150) }); }
+      catch { /* The quantity prompt still works if Telegram cannot load the image. */ }
+    }
     return reply(variant.label + '\nEnter the new total stock (0–1,000,000).', stockButtons([['Cancel', 'cancel']]));
   }
   const input = message.text?.trim();
@@ -120,7 +124,7 @@ async function handleStock(message, action) {
           if (!query.every(word => label.toLowerCase().includes(word))) continue;
           const country = variant.businessClients?.find(entry => entry.code === c.businessClient);
           if (country?.qc?.status !== 'APPROVED') continue;
-          matches.set(sku, { sku, label, button: [variant.variation, sku].filter(Boolean).join(' · ') });
+          matches.set(sku, { sku, label, photo: catalogPhoto(product, variant), button: [variant.variation, sku].filter(Boolean).join(' · ') });
           if (matches.size > 10) return reply('More than 10 variants match. Add the model or colour to narrow your search.');
         }
       }
@@ -438,6 +442,25 @@ async function pollTelegram() {
   }
 }
 
+function jumiaPhoto(value) {
+  if (typeof value !== 'string') return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+        /^(?:[a-z]{2}\.jumia\.is|vendorcenter\.jumia\.com)$/i.test(url.hostname)) return url.href;
+  } catch { /* Missing or malformed listing photo. */ }
+}
+
+function catalogPhoto(product, variant) {
+  for (const entry of [variant, product]) {
+    const images = Array.isArray(entry?.images) ? entry.images : [];
+    for (const image of [...images.filter(image => image?.primary), ...images]) {
+      const url = jumiaPhoto(image?.url);
+      if (url) return url;
+    }
+  }
+}
+
 function money(amount) {
   return amount?.currency && amount.value != null ? amount.currency + ' ' + amount.value : 'Not provided';
 }
@@ -448,12 +471,19 @@ async function sendWhatsAppNotice(text) {
   const { items } = await api.items(orderId);
   if (!Array.isArray(items) || !items.length) throw new Error('Order items not available yet');
   const lines = [];
+  const photos = new Map();
   for (const item of items) {
     const sku = item.product?.sellerSku;
     let variant = item.product?.variation;
-    if (typeof variant !== 'string' && sku) {
-      try { variant = (await api.variation(sku)).variation.variation; } catch { /* Some historical SKUs are unavailable. */ }
+    let photo = jumiaPhoto(item.product?.imageUrl);
+    if ((!photo || typeof variant !== 'string') && sku) {
+      try {
+        const listing = await api.variation(sku);
+        photo ||= catalogPhoto(listing.product, listing.variation);
+        variant ??= listing.variation.variation;
+      } catch { /* Some historical SKUs are unavailable. */ }
     }
+    if (photo) photos.set(sku || photo, { photo, caption: [item.product?.name, variant, sku].filter(Boolean).join(' · ').slice(0, 500) });
     lines.push([
       item.product?.name || 'Product name not provided',
       'Variant: ' + (typeof variant === 'string' && variant.trim() ? variant.trim() : 'Not provided'),
@@ -463,6 +493,10 @@ async function sendWhatsAppNotice(text) {
     ].join('\n'));
   }
   await wa.send(text + '\n\n' + lines.join('\n\n'));
+  for (const { photo, caption } of photos.values()) {
+    try { await wa.sendPhoto(photo, caption); }
+    catch { console.error('WhatsApp order photo could not be delivered'); }
+  }
 }
 
 let commands;
