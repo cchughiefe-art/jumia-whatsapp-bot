@@ -24,7 +24,8 @@ if (!/^[A-Z]{2}$/.test(c.country) || !/^jumia-[a-z]{2}$/.test(c.businessClient))
 const store = new Store(resolve(process.env.DATA_DIR || './data'), process.env.DATA_KEY || '');
 if (!store.acquire()) throw new Error('Another bot instance holds this database lease. Use one process only.');
 const api = new Jumia(c, store);
-const onboarding = process.env.ONBOARDING_ORIGIN && c.shopId ? createOnboarding(store, process.env.ONBOARDING_ORIGIN, c.shopId) : null;
+const onboarding = c.shopId ? createOnboarding(store, c.shopId) : null;
+const onboardingUsers = new Set((process.env.TELEGRAM_ONBOARDING_IDS || '').split(',').map(id => id.trim()).filter(Boolean));
 
 const telegramToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
 const telegramOwner = process.env.TELEGRAM_OWNER_ID?.trim();
@@ -810,14 +811,35 @@ async function pollTelegram() {
         const owner = user === telegramOwner;
         const input = callback ? '' : message.text?.trim() || '';
         const shopChoice = input.match(/^\/myshops\s+([a-f0-9]{16})(?:\s+([1-9]\d?))?$/);
-        if (onboarding && (input === '/connect' || (!owner && input === '/start') || shopChoice)) {
+        const invited = owner || onboardingUsers.has(user);
+        if (/^\/credentials(?:\s|$)/.test(input)) {
+          const remove = () => telegram('deleteMessage', { chat_id: message.chat.id, message_id: message.message_id });
+          if (!onboarding || !invited) {
+            const removed = await remove().catch(() => false);
+            await telegramReply(message.chat.id, removed ? 'Seller signup is unavailable for this account.' : 'Delete your credential message manually.');
+            continue;
+          }
+          const fields = input.split(/\s+/);
+          let removed = false;
+          try {
+            const result = await onboarding.submit(user, fields.length === 3 ? fields[1] : undefined, fields[2], async () => {
+              removed = await remove() === true;
+              return removed;
+            });
+            await telegramReply(message.chat.id, result);
+          } catch {
+            await telegramReply(message.chat.id, removed ? 'Could not verify the Jumia connection. Check your credentials and send /connect again.' :
+              'I could not delete your credential message. Delete it manually and request a new refresh token before trying again.');
+          }
+          continue;
+        }
+        if (onboarding && invited && (input === '/connect' || shopChoice)) {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           try {
-            if (shopChoice) {
-              await telegramReply(message.chat.id, onboarding.choose(user, shopChoice[1], shopChoice[2] && Number(shopChoice[2])));
-            } else {
-              await telegramReply(message.chat.id, 'Connect using your Jumia Vendor Center Self Authorization credentials.',
-                [[{ text: 'Connect Jumia', url: onboarding.begin(user) }]]);
+            if (shopChoice) await telegramReply(message.chat.id, onboarding.choose(user, shopChoice[1], shopChoice[2] && Number(shopChoice[2])));
+            else {
+              onboarding.begin(user);
+              await telegramReply(message.chat.id, 'In this private chat, send /credentials CLIENT_ID REFRESH_TOKEN. I will delete the message before verifying it. Telegram receives the message first. Setup expires in 10 minutes.');
             }
           } catch { await telegramReply(message.chat.id, 'Could not start onboarding. Try again shortly.'); }
           continue;
@@ -1092,11 +1114,7 @@ async function tick() {
   await running;
   if (!stopped) timer = setTimeout(tick, c.pollSeconds * 1000);
 }
-const server = createServer(async (req, res) => {
-  if (onboarding && req.url?.startsWith('/connect/')) {
-    try { if (await onboarding.handle(req, res)) return; }
-    catch { if (!res.headersSent) res.writeHead(500); res.end(); return; }
-  }
+const server = createServer((req, res) => {
   if (req.url !== '/healthz' || req.method !== 'GET') { res.writeHead(404); res.end(); return; }
   const healthy = wa.online && monitor.health.lastSuccess && Date.now() - Date.parse(monitor.health.lastSuccess) < Math.max(c.pollSeconds * 4000, 180000) && !monitor.health.lastError;
   res.writeHead(healthy ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
