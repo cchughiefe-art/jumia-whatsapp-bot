@@ -839,13 +839,35 @@ async function pollTelegram() {
         if (owner && input === '/shop_id') {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           try {
-            const shops = [];
-            for await (const page of api.pages('/shops', {}, 'shops')) {
-              for (const shop of page) {
-                if (orderIdPattern.test(shop.id)) shops.push((shop.name || 'Shop') + ' — ' + shop.id);
+            const shops = new Map();
+            if (c.shopId) shops.set(c.shopId, 'Configured shop');
+            try {
+              for await (const page of api.pages('/shops', {}, 'shops')) {
+                for (const shop of page) {
+                  if (orderIdPattern.test(shop.id)) shops.set(shop.id, shop.name || 'Shop');
+                }
+              }
+            } catch { /* The owner credential may only have order access. */ }
+            if (!shops.size) {
+              const end = Date.now();
+              let checked = 0;
+              scan: for await (const page of api.orders({ size: 10, sort: 'DESC',
+                createdAfter: apiDate(end - 7 * 86400000), createdBefore: apiDate(end) })) {
+                for (const order of page) {
+                  if (checked++ >= 10) break scan;
+                  if (orderIdPattern.test(order.shopId)) shops.set(order.shopId, 'Shop from order ' + (order.number || order.id));
+                  else if (orderIdPattern.test(order.id)) {
+                    const result = await api.items(order.id).catch(() => null);
+                    for (const item of result?.items || []) {
+                      if (orderIdPattern.test(item.shopId)) shops.set(item.shopId, 'Shop from order ' + (order.number || order.id));
+                    }
+                  }
+                }
               }
             }
-            await telegramReply(message.chat.id, shops.length ? shops.join('\n') : 'Jumia returned no shop IDs.');
+            await telegramReply(message.chat.id, shops.size
+              ? [...shops].map(([id, name]) => name + ' — ' + id).join('\n')
+              : 'No shop ID was available from Jumia shops or recent orders.');
           } catch {
             await telegramReply(message.chat.id, 'Could not retrieve shop IDs from Jumia. Check the connection and try again.');
           }
