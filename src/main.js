@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createOnboarding } from './onboarding.js';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -23,6 +24,7 @@ if (!/^[A-Z]{2}$/.test(c.country) || !/^jumia-[a-z]{2}$/.test(c.businessClient))
 const store = new Store(resolve(process.env.DATA_DIR || './data'), process.env.DATA_KEY || '');
 if (!store.acquire()) throw new Error('Another bot instance holds this database lease. Use one process only.');
 const api = new Jumia(c, store);
+const onboarding = process.env.ONBOARDING_ORIGIN && c.shopId ? createOnboarding(store, process.env.ONBOARDING_ORIGIN, c.shopId) : null;
 
 const telegramToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
 const telegramOwner = process.env.TELEGRAM_OWNER_ID?.trim();
@@ -523,6 +525,20 @@ async function pollTelegram() {
         const user = String((callback?.from || message?.from)?.id);
         if (message?.chat?.type !== 'private' || String(message.chat.id) !== user) continue;
         const owner = user === telegramOwner;
+        const input = callback ? '' : message.text?.trim() || '';
+        const shopChoice = input.match(/^\/myshops\s+([a-f0-9]{16})(?:\s+([1-9]\d?))?$/);
+        if (onboarding && (input === '/connect' || (!owner && input === '/start') || shopChoice)) {
+          if (!store.acceptMessage('telegram:' + update.update_id)) continue;
+          try {
+            if (shopChoice) {
+              await telegramReply(message.chat.id, onboarding.choose(user, shopChoice[1], shopChoice[2] && Number(shopChoice[2])));
+            } else {
+              await telegramReply(message.chat.id, 'Connect using your Jumia Vendor Center Self Authorization credentials.',
+                [[{ text: 'Connect Jumia', url: onboarding.begin(user) }]]);
+            }
+          } catch { await telegramReply(message.chat.id, 'Could not start onboarding. Try again shortly.'); }
+          continue;
+        }
         const role = c.shopId && (store.get('staff:' + c.shopId) || []).find(entry => entry.id === user)?.role;
         if (!owner && !['viewer', 'packing'].includes(role)) continue;
         if (!owner) {
@@ -777,7 +793,11 @@ async function tick() {
   await running;
   if (!stopped) timer = setTimeout(tick, c.pollSeconds * 1000);
 }
-const server = createServer((req, res) => {
+const server = createServer(async (req, res) => {
+  if (onboarding && req.url?.startsWith('/connect/')) {
+    try { if (await onboarding.handle(req, res)) return; }
+    catch { if (!res.headersSent) res.writeHead(500); res.end(); return; }
+  }
   if (req.url !== '/healthz' || req.method !== 'GET') { res.writeHead(404); res.end(); return; }
   const healthy = wa.online && monitor.health.lastSuccess && Date.now() - Date.parse(monitor.health.lastSuccess) < Math.max(c.pollSeconds * 4000, 180000) && !monitor.health.lastError;
   res.writeHead(healthy ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
