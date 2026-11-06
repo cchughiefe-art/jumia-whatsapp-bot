@@ -102,12 +102,20 @@ async function handleStock(message, action) {
     if (stockFlow.step !== 'variant' || !/^\d+$/.test(choice)) return reply('That step is no longer active. Use the latest prompt.');
     const variant = stockFlow.matches[Number(choice)];
     if (!variant) return;
-    Object.assign(stockFlow, { variant, step: 'quantity' });
+    let currentStock;
+    try {
+      for await (const page of api.pages('/catalog/stock', { productSids: [variant.id], size: 10 }, 'products')) {
+        const stock = page.find(item => item.sellerSku === variant.sku && Number.isInteger(item.globalStock) && item.globalStock >= 0);
+        if (stock) { currentStock = stock.globalStock; break; }
+      }
+    } catch { /* Stock editing remains available when the lookup fails. */ }
+    const currentLabel = currentStock === undefined ? 'Current stock: unavailable' : 'Current stock: ' + currentStock + ' units';
+    Object.assign(stockFlow, { variant, currentLabel, step: 'quantity' });
     if (variant.photo) {
-      try { await telegram('sendPhoto', { chat_id: chat, photo: variant.photo, caption: 'Listing photo · ' + variant.sku.slice(0, 150) }); }
+      try { await telegram('sendPhoto', { chat_id: chat, photo: variant.photo, caption: variant.label.slice(0, 650) + '\n' + currentLabel }); }
       catch { /* The quantity prompt still works if Telegram cannot load the image. */ }
     }
-    return reply(variant.label + '\nEnter the new total stock (0–1,000,000).', stockButtons([['Cancel', 'cancel']]));
+    return reply(variant.label + '\n' + currentLabel + '\nEnter the new total stock (0–1,000,000). Enter 0 to set it out of stock.', stockButtons([['Cancel', 'cancel']]));
   }
   const input = message.text?.trim();
   if (!input || input.startsWith('/')) return;
@@ -124,7 +132,7 @@ async function handleStock(message, action) {
           if (!query.every(word => label.toLowerCase().includes(word))) continue;
           const country = variant.businessClients?.find(entry => entry.code === c.businessClient);
           if (country?.qc?.status !== 'APPROVED') continue;
-          matches.set(sku, { sku, label, photo: catalogPhoto(product, variant), button: [variant.variation, sku].filter(Boolean).join(' · ') });
+          matches.set(sku, { sku, id: variant.id, label, photo: catalogPhoto(product, variant), button: [variant.variation, sku].filter(Boolean).join(' · ') });
           if (matches.size > 10) return reply('More than 10 variants match. Add the model or colour to narrow your search.');
         }
       }
@@ -144,7 +152,7 @@ async function handleStock(message, action) {
     const code = staged.match(/Send !j confirm (\S+) within 2 minutes/)?.[1];
     if (!code) throw new Error('Could not prepare the stock confirmation');
     Object.assign(stockFlow, { code, step: 'confirm', expires: Date.now() + 120000 });
-    return reply('Set stock to ' + input + '?\n' + variant.label,
+    return reply('Confirm stock update\n\n' + variant.label + '\n' + stockFlow.currentLabel + '\nNew total: ' + input + ' units',
       stockButtons([['Confirm', 'confirm'], ['Cancel', 'cancel']]));
   }
 }
