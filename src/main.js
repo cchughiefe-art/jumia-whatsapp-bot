@@ -421,7 +421,12 @@ async function handleFulfillment(chat, action, tracking, scope) {
   }
   if (step === 'submitPack' && state.step === 'confirmPack') {
     fulfillmentSessions.delete(String(chat));
-    const fresh = pendingUnpacked(await fulfillmentItems(state.order, orderApi, scope?.shopId));
+    let fresh;
+    try {
+      fresh = pendingUnpacked(await fulfillmentItems(state.order, orderApi, scope?.shopId));
+    } catch {
+      return telegramReply(chat, 'Could not check the order with Jumia before packing. No packing request was sent. Tap Refresh order to reopen it.', back);
+    }
     if (!state.ids.every(id => fresh.some(item => item.id === id))) throw new Error('Order items changed. Refresh the order.');
     if (!scope) rememberFulfillment(state.order);
     let result;
@@ -433,7 +438,8 @@ async function handleFulfillment(chat, action, tracking, scope) {
     } catch (error) {
       await telegramReply(chat, 'Jumia did not confirm packing. ' + error.message +
         '\nReopening the order to check the current status.', back);
-      return refresh(state.order);
+      try { return await refresh(state.order); }
+      catch { return telegramReply(chat, 'Jumia is still unavailable. Tap Refresh order to check its status before trying to pack again.', back); }
     }
     const packed = result.success?.packages?.find(entry => state.ids.every(id => entry.orderItems?.includes(id)));
     return telegramReply(chat, packed && !result.error?.packages?.length
