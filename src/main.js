@@ -62,7 +62,7 @@ const startMenu = [
   [{ text: '↪️ Resume fulfillment', callback_data: 'orders:resume' },
    { text: '🩺 Connection status', callback_data: 'home:health' }],
   [{ text: '📋 Activity', callback_data: 'home:activity' },
-   { text: '₦ Profit calculator', callback_data: 'home:profit' }]
+   { text: 'Seller setup', callback_data: 'home:setup' }]
 ];
 const homeButton = [{ text: '🏠 Dashboard', callback_data: 'home:menu' }];
 const needsAttention = [{ text: 'Needs attention', callback_data: 'home:attention' }];
@@ -255,7 +255,7 @@ async function showPendingOrder(chat, id) {
     item.quantity == null ? null : 'Qty ' + item.quantity,
     money(item.paidPriceLocal || item.paidPrice)
   ].filter(Boolean).join(' · '));
-  fulfillment = undefined;
+  if (fulfillment?.chat === String(chat)) fulfillment = undefined;
   const buttons = [orderButton('Back to Pending Orders', 'orders:pending')];
   if (pendingUnpacked(items).length) buttons.unshift(orderButton('Choose drop-off centre', 'pack:' + id));
   if (items.some(item => item.status === 'PENDING' && item.trackingNumber)) buttons.unshift(orderButton('Mark Ready to Ship', 'ready:' + id));
@@ -334,7 +334,7 @@ async function handleFulfillment(chat, action, tracking) {
   if (step === 'pack' || step === 'ready' || step === 'label') {
     if (!orderIdPattern.test(key)) return;
     const items = await fulfillmentItems(key);
-    const state = { id: randomUUID(), order: key, expires: Date.now() + 300000 };
+    const state = { id: randomUUID(), chat: String(chat), order: key, expires: Date.now() + 300000 };
     if (step === 'pack') {
       const eligible = pendingUnpacked(items);
       if (!eligible.length) return showPendingOrder(chat, key);
@@ -356,7 +356,7 @@ async function handleFulfillment(chat, action, tracking) {
       fulfillment.groups.map(([number], i) => orderButton(number, 'package:' + state.id + ':' + i)));
   }
   const state = fulfillment;
-  if (!state || state.id !== key || Date.now() >= state.expires) {
+  if (!state || state.chat !== String(chat) || state.id !== key || Date.now() >= state.expires) {
     return telegramReply(chat, 'This fulfillment selection expired. Reopen the order.');
   }
   const back = [orderButton('Refresh order', 'order:' + state.order)];
@@ -469,19 +469,6 @@ async function showActivity(chat) {
     history.map(entry => orderButton(entry.status + ' · ' + (entry.sku || entry.id), 'feed:' + entry.id)));
 }
 
-function calculateProfit(input) {
-  const fields = input?.split(/\s+/) || [];
-  if (fields.length !== 5 || fields.some(value => !/^\d{1,9}(?:\.\d{1,2})?$/.test(value))) {
-    return 'Send /profit SELL_PRICE COST PACKAGING COMMISSION_PERCENT FIXED_FEE\nExample: /profit 6500 2000 266.67 16 1000\nUse naira amounts and your verified category fees.';
-  }
-  const [price, cost, packaging, commission, fixedFee] = fields.map(Number);
-  if (commission >= 100) return 'Commission must be below 100%.';
-  const net = price * (1 - commission / 100) - cost - packaging - fixedFee;
-  const target = Math.ceil((2000 + cost + packaging + fixedFee) / (1 - commission / 100));
-  return 'Estimated profit: ₦' + net.toFixed(2) + '\nMinimum whole-naira price for ₦2,000 profit: ₦' + target +
-    '\nCalculated using the fees you entered.';
-}
-
 function rememberTelegramFeed(reply, stockUpdate) {
   const id = reply?.match(/Feed: ([a-f0-9-]{36})/i)?.[1];
   if (id && orderIdPattern.test(id)) {
@@ -533,8 +520,28 @@ async function pollTelegram() {
         offset = update.update_id + 1;
         const callback = update.callback_query;
         const message = callback?.message || update.message;
-        if (message?.chat?.type !== 'private' || String((callback?.from || message.from)?.id) !== telegramOwner ||
-            String(message.chat.id) !== telegramOwner) continue;
+        const user = String((callback?.from || message?.from)?.id);
+        if (message?.chat?.type !== 'private' || String(message.chat.id) !== user) continue;
+        const owner = user === telegramOwner;
+        const role = c.shopId && (store.get('staff:' + c.shopId) || []).find(entry => entry.id === user)?.role;
+        if (!owner && !['viewer', 'packing'].includes(role)) continue;
+        if (!owner) {
+          const action = callback?.data || '';
+          const text = callback ? '' : message.text?.trim() || '';
+          if (text === '/start' || action === 'home:menu') {
+            if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+            await telegramReply(message.chat.id, 'Jumia staff dashboard · ' + role,
+              [orderButton('Pending orders', 'orders:pending'), orderButton('Ready to ship', 'orders:ready')]);
+            continue;
+          }
+          const read = /^(order:|orders:(pending$|ready$|search$|page:))/.test(action) || /^\/(pending|find_order)(?:\s|$)/.test(text);
+          const pack = role === 'packing' && (/^(pack|ready|label|toggleItem|chooseProvider|provider|package|submitPack|submitReady):/.test(action) || /^\/tracking\s/.test(text));
+          if (!read && !pack) {
+            if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+            await telegramReply(message.chat.id, 'Your staff role cannot use this action.');
+            continue;
+          }
+        }
         if (!store.acceptMessage('telegram:' + update.update_id)) continue;
         const action = callback?.data || '';
         const watch = !callback && message.text?.trim().match(/^\/watch_stock\s+(\S+)\s+(\S+)$/);
@@ -543,12 +550,34 @@ async function pollTelegram() {
           catch { await telegramReply(message.chat.id, 'Could not configure the stock alert. Check the exact SKU.'); }
           continue;
         }
-        const profit = !callback && message.text?.trim().match(/^\/profit(?:\s+(.+))?$/);
-        if (['home:activity', 'home:profit', 'home:attention'].includes(action) || profit) {
+        const admin = !callback && message.text?.trim().match(/^\/staff(?:\s+(add|remove)\s+([1-9]\d{0,15})(?:\s+(viewer|packing))?)?$/);
+        if (owner && (admin || action === 'home:setup' || message.text?.trim() === '/setup')) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+          const staff = store.get('staff:' + c.shopId) || [];
+          if (admin?.[1]) {
+            const [, operation, id, role] = admin;
+            if (!c.shopId || id === telegramOwner || (operation === 'add') !== Boolean(role)) {
+              await telegramReply(message.chat.id, 'Set JUMIA_SHOP_ID and use /staff add TELEGRAM_ID viewer|packing or /staff remove TELEGRAM_ID.');
+              continue;
+            }
+            const next = staff.filter(entry => entry.id !== id);
+            if (operation === 'add') next.push({ id, role });
+            store.set('staff:' + c.shopId, next);
+            if (fulfillment?.chat === id) fulfillment = undefined;
+            await telegramReply(message.chat.id, operation === 'add' ? 'Staff role saved: ' + role : 'Staff access removed.');
+          } else {
+            await telegramReply(message.chat.id, 'Seller setup · ' + c.country + '\nShop: ' + (c.shopId || 'Set JUMIA_SHOP_ID to enable staff') +
+              '\nJumia: ' + (monitor.health.lastSuccess && !monitor.health.lastError ? 'Connected' : 'Check connection') +
+              '\nWhatsApp: ' + (wa.online ? 'Connected' : 'Offline') +
+              '\n\n/staff add TELEGRAM_ID viewer\n/staff add TELEGRAM_ID packing\n/staff remove TELEGRAM_ID\n\n' +
+              (staff.map(entry => entry.id + ' · ' + entry.role).join('\n') || 'No staff assigned.'));
+          }
+          continue;
+        }
+        if (['home:activity', 'home:attention'].includes(action)) {
+          await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
           if (action === 'home:attention') await showNeedsAttention(message.chat.id);
-          else if (action === 'home:activity') await showActivity(message.chat.id);
-          else await telegramReply(message.chat.id, calculateProfit(profit?.[1]));
+          else await showActivity(message.chat.id);
           continue;
         }
         const orderSearch = !callback && message.text?.trim().match(/^\/find_order\s+([a-z0-9-]{1,36})$/i);
