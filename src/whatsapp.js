@@ -71,7 +71,7 @@ export class WhatsApp {
       }
     });
   }
-  async sendPhoto(url, caption) {
+  async sendPhoto(url, caption, jid = this.config.ownerPhone + '@s.whatsapp.net') {
     if (!this.online || !this.sock) throw new Error('WhatsApp is offline');
     const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8000) });
     if (!response.ok || !/^image\/(jpeg|png|webp)(?:;|$)/i.test(response.headers.get('content-type') || '')) {
@@ -84,7 +84,7 @@ export class WhatsApp {
       if (size > 5_000_000) throw new Error('Product image is too large');
       chunks.push(chunk);
     }
-    await this.sock.sendMessage(this.config.ownerPhone + '@s.whatsapp.net', {
+    await this.sock.sendMessage(jid, {
       image: Buffer.concat(chunks, size), caption
     });
   }
