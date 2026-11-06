@@ -37,11 +37,12 @@ export class Jumia {
     if (!/^\/(orders(?:\/items|\/pack|\/shipment-providers|\/ready-to-ship|\/print-labels)?|v2\/orders\/pack|shops|catalog\/(?:products|stock)|feeds\/(?:[a-zA-Z0-9-]+|products\/(?:stock|price|status)))$/.test(path)) throw new Error('Endpoint not allowlisted');
     const url = new URL(path, 'https://vendor-api.jumia.com');
     for (const [k, v] of Object.entries(query)) for (const value of Array.isArray(v) ? v : [v]) if (value !== undefined && value !== '') url.searchParams.append(k, value);
+    const packing = method === 'POST' && (path === '/orders/pack' || path === '/v2/orders/pack');
     let token = await this.token();
     for (let attempt = 0; attempt < 4; attempt++) {
       let r;
       try {
-        r = await this.limited(() => this.fetch(url, { method, headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000), redirect: 'error' }));
+        r = await this.limited(() => this.fetch(url, { method, headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(packing ? 60000 : 20000), redirect: 'error' }));
       } catch (error) {
         if (method !== 'GET' || attempt >= 2 || !['TypeError', 'TimeoutError'].includes(error.name)) throw error;
         await sleep(500 * 2 ** attempt);
