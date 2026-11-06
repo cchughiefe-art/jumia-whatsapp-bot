@@ -266,6 +266,16 @@ async function resumeFulfillment(chat) {
     ids.map(id => orderButton('Order ' + id, 'order:' + id)));
 }
 
+function showPackageSelection(chat, state) {
+  const buttons = state.eligible.map((item, index) => orderButton(
+    (state.selected.has(item.id) ? '✓ ' : '○ ') + [item.product?.name || 'Item', item.product?.variation, item.product?.sellerSku].filter(Boolean).join(' · '),
+    'toggleItem:' + state.id + ':' + index));
+  if (state.selected.size) buttons.push(orderButton('Choose drop-off centre', 'chooseProvider:' + state.id));
+  buttons.push(orderButton('Cancel', 'order:' + state.order));
+  return telegramReply(chat, state.selected.size + ' of ' + state.eligible.length +
+    ' items selected for this package. Tap an item to include or remove it.', buttons);
+}
+
 async function handleFulfillment(chat, action, tracking) {
   const [step, key, index] = action.split(':');
   if (step === 'pack' || step === 'ready' || step === 'label') {
@@ -275,13 +285,9 @@ async function handleFulfillment(chat, action, tracking) {
     if (step === 'pack') {
       const eligible = pendingUnpacked(items);
       if (!eligible.length) return showPendingOrder(chat, key);
-      const ids = eligible.map(item => item.id);
-      const { orderItems } = await api.request('/orders/shipment-providers', { query: { orderItemId: ids } });
-      const providers = availableProviders(orderItems, ids);
-      if (!providers.length) throw new Error('Jumia returned no common centre for these items');
-      fulfillment = { ...state, step, ids, providers, items: eligible };
-      return telegramReply(chat, 'Choose a Jumia drop-off option for these items:\n' + eligible.map(item => item.product?.name || item.id).join('\n'),
-        providers.map((provider, i) => orderButton(provider.name, 'provider:' + state.id + ':' + i)));
+      fulfillment = { ...state, step: 'selectItems', eligible, selected: new Set(eligible.map(item => item.id)) };
+      return showPackageSelection(chat, fulfillment);
+
     }
     const status = step === 'ready' ? 'PENDING' : 'READY_TO_SHIP';
     const groups = new Map();
@@ -301,6 +307,25 @@ async function handleFulfillment(chat, action, tracking) {
     return telegramReply(chat, 'This fulfillment selection expired. Reopen the order.');
   }
   const back = [orderButton('Refresh order', 'order:' + state.order)];
+  if (step === 'toggleItem' && state.step === 'selectItems') {
+    const item = state.eligible[Number(index)];
+    if (!item) return;
+    if (state.selected.has(item.id)) state.selected.delete(item.id);
+    else state.selected.add(item.id);
+    return showPackageSelection(chat, state);
+  }
+  if (step === 'chooseProvider' && state.step === 'selectItems' && state.selected.size) {
+    const ids = [...state.selected];
+    const { orderItems } = await api.request('/orders/shipment-providers', { query: { orderItemId: ids } });
+    const providers = availableProviders(orderItems, ids);
+    if (!providers.length) {
+      await telegramReply(chat, 'No shared drop-off centre for this selection. Choose a smaller package.');
+      return showPackageSelection(chat, state);
+    }
+    Object.assign(state, { step: 'pack', ids, providers, items: state.eligible.filter(item => state.selected.has(item.id)) });
+    return telegramReply(chat, 'Choose a drop-off centre for ' + ids.length + ' selected items.',
+      [...providers.map((provider, i) => orderButton(provider.name, 'provider:' + state.id + ':' + i)), ...back]);
+  }
   if (step === 'provider' && state.step === 'pack') {
     const provider = state.providers[Number(index)];
     if (!provider) return;
@@ -437,7 +462,7 @@ async function pollTelegram() {
           continue;
         }
         const tracking = !callback && message.text?.trim().match(/^\/tracking\s+(.+)$/);
-        if (/^(pack|ready|label|provider|package|submitPack|submitReady):/.test(action) || tracking) {
+        if (/^(pack|ready|label|toggleItem|chooseProvider|provider|package|submitPack|submitReady):/.test(action) || tracking) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
           const order = fulfillment?.order || action.split(':')[1];
           try { await handleFulfillment(message.chat.id, tracking ? 'tracking:' + fulfillment?.id : action, tracking?.[1]); }
