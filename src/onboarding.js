@@ -77,9 +77,13 @@ export function createOnboarding(store, origin, existingShop) {
       const shopKey = 'sellerShop:' + shop.id.toLowerCase();
       const saved = store.get(shopKey);
       if (shop.id.toLowerCase() === existingShop?.toLowerCase() || (saved && saved.owner !== user)) return 'That shop already has an owner on this bot.';
-      store.set(shopKey, { ...shop, owner: user, clientId: pending.clientId, oauth: pending.oauth });
+      const credentialKey = 'sellerCredential:' + user + ':' + digest(pending.clientId);
+      store.set(credentialKey, { clientId: pending.clientId, oauth: pending.oauth });
+      store.set(shopKey, { ...shop, owner: user, credentialKey });
+      const memberships = store.get('sellerMembership:' + user) || [];
+      store.set('sellerMembership:' + user, [...new Set([...memberships, shopKey])]);
       store.remove(key);
-      return 'Connection saved for ' + shop.name + '. Shared shop controls are still being integrated.';
+      return 'Connection saved for ' + shop.name + '. Send /shops to open it.';
     });
   }
   return { begin, handle, choose };
