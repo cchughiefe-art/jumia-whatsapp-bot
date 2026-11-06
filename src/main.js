@@ -81,6 +81,40 @@ async function readGlobalStock(variant) {
   }
 }
 
+async function watchStock(chat, sku, threshold) {
+  const watches = store.get('stockWatches') || [];
+  const rest = watches.filter(entry => entry.sku !== sku);
+  if (threshold === 'off') {
+    store.set('stockWatches', rest);
+    return telegramReply(chat, 'Stock alerts disabled for ' + sku);
+  }
+  if (!/^\d{1,6}$/.test(threshold) || rest.length >= 20) {
+    return telegramReply(chat, 'Use a threshold from 0 to 999999. Up to 20 SKUs can be watched.');
+  }
+  const { variation } = await api.variation(sku);
+  store.set('stockWatches', [...rest, { sku: variation.sellerSku, id: variation.id, threshold: Number(threshold) }]);
+  return telegramReply(chat, 'Watching ' + sku + ' at ' + threshold + ' units or below.');
+}
+
+let nextStockScan = 0;
+async function scanStockWatches() {
+  if (Date.now() < nextStockScan) return;
+  nextStockScan = Date.now() + 300000;
+  const watches = store.get('stockWatches') || [];
+  for (const watch of watches) {
+    try {
+      const actual = await readGlobalStock(watch);
+      if (actual === undefined) continue;
+      const low = actual <= watch.threshold;
+      if (low === Boolean(watch.alerted)) continue;
+      if (low) await telegramReply(telegramOwner, 'Low stock · ' + watch.sku + '\nGlobal stock: ' + actual + ' units.', startMenu);
+      const current = store.get('stockWatches') || [];
+      store.set('stockWatches', current.map(entry => entry.sku === watch.sku &&
+        entry.id === watch.id && entry.threshold === watch.threshold ? { ...entry, alerted: low } : entry));
+    } catch { console.error('Stock watch check deferred'); }
+  }
+}
+
 function stockLabel(value) {
   return value === undefined ? 'Global stock: unavailable' : 'Global stock: ' + value + ' units';
 }
@@ -486,6 +520,12 @@ async function pollTelegram() {
             String(message.chat.id) !== telegramOwner) continue;
         if (!store.acceptMessage('telegram:' + update.update_id)) continue;
         const action = callback?.data || '';
+        const watch = !callback && message.text?.trim().match(/^\/watch_stock\s+(\S+)\s+(\S+)$/);
+        if (watch) {
+          try { await watchStock(message.chat.id, watch[1], watch[2]); }
+          catch { await telegramReply(message.chat.id, 'Could not configure the stock alert. Check the exact SKU.'); }
+          continue;
+        }
         const profit = !callback && message.text?.trim().match(/^\/profit(?:\s+(.+))?$/);
         if (['home:activity', 'home:profit'].includes(action) || profit) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
@@ -674,6 +714,7 @@ let stopped = false, timer, running = Promise.resolve();
 async function tick() {
   if (stopped) return;
   running = (async () => {
+    if (telegramEnabled) await scanStockWatches();
     try { await monitor.scan(); } catch (e) { console.error('Order polling failed:', e.message); }
     try { await monitor.checkFeeds(); } catch (e) { console.error('Feed polling failed:', e.message); }
     if (telegramEnabled) {
