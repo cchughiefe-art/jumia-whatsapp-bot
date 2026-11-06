@@ -34,8 +34,8 @@ const telegramStop = new AbortController();
 
 async function telegram(method, body) {
   const response = await fetch('https://api.telegram.org/bot' + telegramToken + '/' + method, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body), redirect: 'error',
+    method: 'POST', headers: body instanceof FormData ? {} : { 'Content-Type': 'application/json' },
+    body: body instanceof FormData ? body : JSON.stringify(body), redirect: 'error',
     signal: AbortSignal.any([telegramStop.signal, AbortSignal.timeout(35000)])
   });
   if (!response.ok) throw new Error('Telegram HTTP ' + response.status);
@@ -54,7 +54,7 @@ async function telegramReply(chat, text, buttons) {
 
 let stockFlow;
 const stockOwner = 'telegram-stock:' + telegramOwner;
-const startMenu = [[{ text: 'Update Stock', callback_data: 'stock:start' }, { text: 'Pending Orders', callback_data: 'orders:pending' }]];
+const startMenu = [[{ text: 'Update Stock', callback_data: 'stock:start' }, { text: 'Pending Orders', callback_data: 'orders:pending' }], [{ text: 'Ready to Ship Orders', callback_data: 'orders:ready' }]];
 
 function stockButtons(choices) {
   return choices.map(([text, action]) => [{
@@ -135,16 +135,16 @@ async function handleStock(message, action) {
 
 const orderIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
-async function pendingOrders(chat) {
+async function pendingOrders(chat, status = 'PENDING') {
   const orders = [];
   for await (const page of api.orders({
-    status: 'PENDING', sort: 'DESC', size: 10,
+    status, sort: 'DESC', size: 10,
     createdAfter: apiDate(Date.now() - 7 * 86400000), createdBefore: apiDate(Date.now())
   })) {
     orders.push(...page.filter(order => orderIdPattern.test(order.id)));
     if (orders.length >= 10) break;
   }
-  return telegramReply(chat, orders.length ? 'Pending orders from the last 7 days. Tap an order to see what to pack.' : 'No pending orders in the last 7 days.',
+  return telegramReply(chat, (status === 'PENDING' ? 'Pending orders' : 'Ready to Ship orders') + ' from the last 7 days. Tap an order to open it.' + (orders.length ? '' : '\nNo matching orders.'),
     orders.slice(0, 10).map(order => [{ text: 'Order ' + (order.number || order.id), callback_data: 'order:' + order.id }]));
 }
 
@@ -160,8 +160,147 @@ async function showPendingOrder(chat, id) {
     item.quantity == null ? null : 'Qty ' + item.quantity,
     money(item.paidPriceLocal || item.paidPrice)
   ].filter(Boolean).join(' · '));
+  fulfillment = undefined;
+  const buttons = [orderButton('Back to Pending Orders', 'orders:pending')];
+  if (pendingUnpacked(items).length) buttons.unshift(orderButton('Choose drop-off centre', 'pack:' + id));
+  if (items.some(item => item.status === 'PENDING' && item.trackingNumber)) buttons.unshift(orderButton('Mark Ready to Ship', 'ready:' + id));
+  if (items.some(item => item.status === 'READY_TO_SHIP' && item.trackingNumber)) buttons.unshift(orderButton('Get shipping label', 'label:' + id));
   return telegramReply(chat, 'Order ' + id + '\n\n' + (lines.join('\n') || 'No items returned.'),
-    [[{ text: 'Back to Pending Orders', callback_data: 'orders:pending' }]]);
+    buttons);
+}
+
+
+let fulfillment;
+
+function orderButton(text, data) {
+  return [{ text: Array.from(text).slice(0, 70).join(''), callback_data: data }];
+}
+
+async function fulfillmentItems(id) {
+  const { items } = await api.items(id);
+  if (!Array.isArray(items)) throw new Error('Jumia did not return an item list');
+  return items.filter(item => orderIdPattern.test(item.id));
+}
+
+function availableProviders(rows, ids) {
+  if (!Array.isArray(rows)) throw new Error('Jumia did not return shipment options');
+  const choices = ids.map(id => rows.find(row => row.id === id)?.shipmentProviders || []);
+  return choices[0].filter(provider => orderIdPattern.test(provider.id) &&
+    choices.every(list => list.some(option => option.id === provider.id)))
+    .map(provider => ({
+      id: provider.id, name: provider.name || provider.id,
+      trackingRequired: choices.some(list => list.some(option =>
+        option.id === provider.id && (option.requireTrackingCode || option.requiredTrackingCode)))
+    }));
+}
+
+function pendingUnpacked(items) {
+  return items.filter(item => item.status === 'PENDING' && !item.trackingNumber &&
+    String(item.shipmentType).toLowerCase() === 'dropshipping');
+}
+
+async function sendShippingLabel(chat, label) {
+  if (typeof label.label !== 'string' || label.label.length > 25000000) throw new Error('Invalid shipping label size');
+  const pdf = Buffer.from(label.label, 'base64');
+  if (pdf.subarray(0, 5).toString() !== '%PDF-') throw new Error('Jumia did not return a PDF label');
+  const name = String(label.trackingNumber || 'jumia').replace(/[^a-z0-9_-]/gi, '').slice(0, 80);
+  const body = new FormData();
+  body.set('chat_id', String(chat));
+  body.set('document', new Blob([pdf], { type: 'application/pdf' }), name + '-shipping-label.pdf');
+  await telegram('sendDocument', body);
+}
+
+async function handleFulfillment(chat, action, tracking) {
+  const [step, key, index] = action.split(':');
+  if (step === 'pack' || step === 'ready' || step === 'label') {
+    if (!orderIdPattern.test(key)) return;
+    const items = await fulfillmentItems(key);
+    const state = { id: randomUUID(), order: key, expires: Date.now() + 300000 };
+    if (step === 'pack') {
+      const eligible = pendingUnpacked(items);
+      if (!eligible.length) return showPendingOrder(chat, key);
+      const ids = eligible.map(item => item.id);
+      const { orderItems } = await api.request('/orders/shipment-providers', { query: { orderItemId: ids } });
+      const providers = availableProviders(orderItems, ids);
+      if (!providers.length) throw new Error('Jumia returned no common centre for these items');
+      fulfillment = { ...state, step, ids, providers, items: eligible };
+      return telegramReply(chat, 'Choose a Jumia drop-off option for these items:\n' + eligible.map(item => item.product?.name || item.id).join('\n'),
+        providers.map((provider, i) => orderButton(provider.name, 'provider:' + state.id + ':' + i)));
+    }
+    const status = step === 'ready' ? 'PENDING' : 'READY_TO_SHIP';
+    const groups = new Map();
+    for (const item of items) {
+      if (item.status !== status || !item.trackingNumber) continue;
+      const group = groups.get(item.trackingNumber) || [];
+      group.push(item.id);
+      groups.set(item.trackingNumber, group);
+    }
+    if (!groups.size) return showPendingOrder(chat, key);
+    fulfillment = { ...state, step, groups: [...groups] };
+    return telegramReply(chat, step === 'ready' ? 'Choose the package to mark Ready to Ship.' : 'Choose the package label to download.',
+      fulfillment.groups.map(([number], i) => orderButton(number, 'package:' + state.id + ':' + i)));
+  }
+  const state = fulfillment;
+  if (!state || state.id !== key || Date.now() >= state.expires) {
+    return telegramReply(chat, 'This fulfillment selection expired. Reopen the order.');
+  }
+  const back = [orderButton('Refresh order', 'order:' + state.order)];
+  if (step === 'provider' && state.step === 'pack') {
+    const provider = state.providers[Number(index)];
+    if (!provider) return;
+    state.provider = provider;
+    state.step = provider.trackingRequired ? 'tracking' : 'confirmPack';
+    const summary = state.items.map(item => [item.product?.name || item.id, item.product?.variation, item.product?.sellerSku].filter(Boolean).join(' · ')).join('\n');
+    if (provider.trackingRequired) return telegramReply(chat, 'Centre: ' + provider.name + '\n' + summary + '\nThis centre requires a tracking code. Send /tracking CODE.', back);
+    return telegramReply(chat, 'Centre: ' + provider.name + '\n' + summary + '\nConfirm once the items are physically packed.',
+      [orderButton('Confirm packing', 'submitPack:' + state.id), ...back]);
+  }
+  if (step === 'tracking' && state.step === 'tracking') {
+    if (!/^[A-Za-z0-9._-]{1,100}$/.test(tracking)) throw new Error('Use /tracking followed by the carrier tracking code');
+    state.tracking = tracking;
+    state.step = 'confirmPack';
+    return telegramReply(chat, 'Confirm packing for ' + state.provider.name + ' with tracking code ' + tracking + '?',
+      [orderButton('Confirm packing', 'submitPack:' + state.id), ...back]);
+  }
+  if (step === 'package' && ['ready', 'label'].includes(state.step)) {
+    const group = state.groups[Number(index)];
+    if (!group) return;
+    const [number, ids] = group;
+    if (state.step === 'label') {
+      const result = await api.request('/orders/print-labels', { method: 'POST', body: { orderItemIds: ids } });
+      const label = result.success?.labels?.find(entry => entry.trackingNumber === number);
+      if (!label) throw new Error('Jumia did not generate this package label');
+      return sendShippingLabel(chat, label);
+    }
+    Object.assign(state, { number, ids, step: 'confirmReady' });
+    return telegramReply(chat, 'Mark package ' + number + ' Ready to Ship?',
+      [orderButton('Confirm Ready to Ship', 'submitReady:' + state.id), ...back]);
+  }
+  if (step === 'submitPack' && state.step === 'confirmPack') {
+    fulfillment = undefined;
+    const fresh = pendingUnpacked(await fulfillmentItems(state.order));
+    if (!state.ids.every(id => fresh.some(item => item.id === id))) throw new Error('Order items changed. Refresh the order.');
+    const result = await api.request('/v2/orders/pack', { method: 'POST', body: { packages: [{
+      orderItems: state.ids, shipmentProviderId: state.provider.id,
+      ...(state.tracking ? { trackingCode: state.tracking } : {})
+    }] } });
+    const packed = result.success?.packages?.find(entry => state.ids.every(id => entry.orderItems?.includes(id)));
+    return telegramReply(chat, packed && !result.error?.packages?.length
+      ? 'Packed. Tracking: ' + (packed.trackingNumber || 'pending') + '. Refresh to mark Ready to Ship.'
+      : 'Jumia did not confirm every item as packed. Refresh the order to see what changed.', back);
+  }
+  if (step === 'submitReady' && state.step === 'confirmReady') {
+    fulfillment = undefined;
+    const fresh = await fulfillmentItems(state.order);
+    if (!state.ids.every(id => fresh.some(item => item.id === id && item.status === 'PENDING' && item.trackingNumber === state.number))) {
+      throw new Error('Package status changed. Refresh the order.');
+    }
+    const result = await api.request('/orders/ready-to-ship', { method: 'POST', body: { orderItemIds: state.ids } });
+    const confirmed = result.success?.packages?.flatMap(entry => entry.orderItemIds || entry.orderItems || []) || [];
+    return telegramReply(chat, state.ids.every(id => confirmed.includes(id)) && !result.error?.orderItems?.length
+      ? 'Ready to Ship. Refresh the order to get the label.'
+      : 'Jumia did not confirm every item as Ready to Ship. Refresh the order to see what changed.', back);
+  }
 }
 
 async function pollTelegram() {
@@ -177,11 +316,23 @@ async function pollTelegram() {
         if (message?.chat?.type !== 'private' || String((callback?.from || message.from)?.id) !== telegramOwner ||
             String(message.chat.id) !== telegramOwner) continue;
         if (!store.acceptMessage('telegram:' + update.update_id)) continue;
-        if (callback?.data === 'orders:pending' || callback?.data?.startsWith('order:') || (!callback && message.text?.trim() === '/pending')) {
+        const action = callback?.data || '';
+        const tracking = !callback && message.text?.trim().match(/^\/tracking\s+(.+)$/);
+        if (/^(pack|ready|label|provider|package|submitPack|submitReady):/.test(action) || tracking) {
+          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+          const order = fulfillment?.order || action.split(':')[1];
+          try { await handleFulfillment(message.chat.id, tracking ? 'tracking:' + fulfillment?.id : action, tracking?.[1]); }
+          catch (error) {
+            await telegramReply(message.chat.id, 'Fulfillment step failed: ' + String(error.message).slice(0, 300) + '\nRefresh the order to check its current state before retrying.',
+              orderIdPattern.test(order) ? [orderButton('Refresh order', 'order:' + order)] : startMenu);
+          }
+          continue;
+        }
+        if (action === 'orders:ready' || callback?.data === 'orders:pending' || callback?.data?.startsWith('order:') || (!callback && message.text?.trim() === '/pending')) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
           try {
             if (callback?.data?.startsWith('order:')) await showPendingOrder(message.chat.id, callback.data.slice(6));
-            else await pendingOrders(message.chat.id);
+            else await pendingOrders(message.chat.id, action === 'orders:ready' ? 'READY_TO_SHIP' : 'PENDING');
           } catch (error) {
             await telegramReply(message.chat.id, 'Could not load orders: ' + String(error.message).slice(0, 500), startMenu);
           }
