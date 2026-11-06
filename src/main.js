@@ -365,7 +365,8 @@ async function handleFulfillment(chat, action, tracking, scope) {
   }
   const state = fulfillmentSessions.get(String(chat));
   if (!state || state.chat !== String(chat) || state.shopId !== scope?.shopId || state.id !== key || Date.now() >= state.expires) {
-    return telegramReply(chat, 'This fulfillment selection expired. Reopen the order.');
+    return telegramReply(chat, 'This fulfillment selection expired. Reopen the order.',
+      scope?.orderId ? [button('Refresh order', 'order:' + scope.orderId)] : [button('Pending orders', 'orders:pending')]);
   }
   const back = [button('Refresh order', 'order:' + state.order)];
   if (step === 'toggleItem' && state.step === 'selectItems') {
@@ -423,10 +424,17 @@ async function handleFulfillment(chat, action, tracking, scope) {
     const fresh = pendingUnpacked(await fulfillmentItems(state.order, orderApi, scope?.shopId));
     if (!state.ids.every(id => fresh.some(item => item.id === id))) throw new Error('Order items changed. Refresh the order.');
     if (!scope) rememberFulfillment(state.order);
-    const result = await orderApi.request('/v2/orders/pack', { method: 'POST', body: { packages: [{
-      orderItems: state.ids, shipmentProviderId: state.provider.id,
-      ...(state.tracking ? { trackingCode: state.tracking } : {})
-    }] } });
+    let result;
+    try {
+      result = await orderApi.request('/v2/orders/pack', { method: 'POST', body: { packages: [{
+        orderItems: state.ids, shipmentProviderId: state.provider.id,
+        ...(state.tracking ? { trackingCode: state.tracking } : {})
+      }] } });
+    } catch (error) {
+      await telegramReply(chat, 'Jumia did not confirm packing. ' + error.message +
+        '\nReopening the order to check the current status.', back);
+      return refresh(state.order);
+    }
     const packed = result.success?.packages?.find(entry => state.ids.every(id => entry.orderItems?.includes(id)));
     return telegramReply(chat, packed && !result.error?.packages?.length
       ? 'Packed. Tracking: ' + (packed.trackingNumber || 'pending') + '. Refresh to mark Ready to Ship.'
@@ -752,7 +760,7 @@ async function sellerDashboard(user, chat, action, args = []) {
     const trackingCode = args[0];
     if (selection.nextAction.startsWith('tracking:') && !trackingCode) return;
     return handleFulfillment(chat, selection.nextAction, trackingCode, {
-      api: sellerApi, shopId: shop.id, button: scopedButton,
+      api: sellerApi, shopId: shop.id, orderId: selection.orderId, button: scopedButton,
       refresh: () => sellerDashboard(user, chat, 'seller:item:' + (selection.root || key)),
       tracking: id => '/shop_tracking ' + scopedButton('Tracking', 'tracking:' + id)[0].callback_data.split(':').at(-1) + ' CODE'
     });
