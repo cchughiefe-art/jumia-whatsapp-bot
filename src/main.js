@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from './store.js';
-import { Jumia } from './jumia.js';
+import { Jumia, apiDate } from './jumia.js';
 import { Monitor } from './monitor.js';
 import { Commands } from './commands.js';
 import { WhatsApp } from './whatsapp.js';
@@ -54,7 +54,7 @@ async function telegramReply(chat, text, buttons) {
 
 let stockFlow;
 const stockOwner = 'telegram-stock:' + telegramOwner;
-const startMenu = [[{ text: 'Update Stock', callback_data: 'stock:start' }]];
+const startMenu = [[{ text: 'Update Stock', callback_data: 'stock:start' }, { text: 'Pending Orders', callback_data: 'orders:pending' }]];
 
 function stockButtons(choices) {
   return choices.map(([text, action]) => [{
@@ -132,6 +132,38 @@ async function handleStock(message, action) {
   }
 }
 
+
+const orderIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+async function pendingOrders(chat) {
+  const orders = [];
+  for await (const page of api.orders({
+    status: 'PENDING', sort: 'DESC', size: 10,
+    createdAfter: apiDate(Date.now() - 7 * 86400000), createdBefore: apiDate(Date.now())
+  })) {
+    orders.push(...page.filter(order => orderIdPattern.test(order.id)));
+    if (orders.length >= 10) break;
+  }
+  return telegramReply(chat, orders.length ? 'Pending orders from the last 7 days. Tap an order to see what to pack.' : 'No pending orders in the last 7 days.',
+    orders.slice(0, 10).map(order => [{ text: 'Order ' + (order.number || order.id), callback_data: 'order:' + order.id }]));
+}
+
+async function showPendingOrder(chat, id) {
+  if (!orderIdPattern.test(id)) return;
+  const { items } = await api.items(id);
+  if (!Array.isArray(items)) throw new Error('Jumia did not return an item list');
+  const lines = items.map(item => [
+    item.product?.name || 'Unnamed item',
+    item.product?.variation,
+    item.product?.sellerSku,
+    item.status,
+    item.quantity == null ? null : 'Qty ' + item.quantity,
+    money(item.paidPriceLocal || item.paidPrice)
+  ].filter(Boolean).join(' · '));
+  return telegramReply(chat, 'Order ' + id + '\n\n' + (lines.join('\n') || 'No items returned.'),
+    [[{ text: 'Back to Pending Orders', callback_data: 'orders:pending' }]]);
+}
+
 async function pollTelegram() {
   let offset;
   while (!telegramStop.signal.aborted) {
@@ -145,6 +177,16 @@ async function pollTelegram() {
         if (message?.chat?.type !== 'private' || String((callback?.from || message.from)?.id) !== telegramOwner ||
             String(message.chat.id) !== telegramOwner) continue;
         if (!store.acceptMessage('telegram:' + update.update_id)) continue;
+        if (callback?.data === 'orders:pending' || callback?.data?.startsWith('order:') || (!callback && message.text?.trim() === '/pending')) {
+          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+          try {
+            if (callback?.data?.startsWith('order:')) await showPendingOrder(message.chat.id, callback.data.slice(6));
+            else await pendingOrders(message.chat.id);
+          } catch (error) {
+            await telegramReply(message.chat.id, 'Could not load orders: ' + String(error.message).slice(0, 500), startMenu);
+          }
+          continue;
+        }
         if (callback || message.text?.trim() === '/update_stock' || (stockFlow && !message.text?.trim().startsWith('/'))) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
           try { await handleStock(message, callback?.data); }
