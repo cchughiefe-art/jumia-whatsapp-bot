@@ -65,6 +65,8 @@ const startMenu = [
    { text: '₦ Profit calculator', callback_data: 'home:profit' }]
 ];
 const homeButton = [{ text: '🏠 Dashboard', callback_data: 'home:menu' }];
+const needsAttention = [{ text: 'Needs attention', callback_data: 'home:attention' }];
+startMenu.unshift(needsAttention);
 const homeText = '🏪 Jumia Seller Dashboard\n\nChoose what you want to do below. New order alerts arrive on WhatsApp.\n\nType /help for the full command list.';
 
 function stockButtons(choices) {
@@ -446,6 +448,21 @@ function recordFeedActivity(id, status, sku) {
   }, ...history.filter(entry => entry.id !== id)].slice(0, 50));
 }
 
+async function showNeedsAttention(chat) {
+  const low = (store.get('stockWatches') || []).filter(entry => entry.alerted);
+  const failed = (store.get('telegramFeedActivity') || []).filter(entry => entry.status === 'Failed');
+  const pending = store.get('pendingFeeds') || [];
+  const lines = ['Needs attention', '', 'Updates awaiting Jumia: ' + pending.length,
+    'Failed updates in recent history: ' + failed.length, 'Watched variants last seen low: ' + low.length];
+  for (const entry of low.slice(0, 5)) lines.push('• ' + entry.sku);
+  return telegramReply(chat, lines.join('\n'), [
+    orderButton('Pending orders', 'orders:pending'),
+    orderButton('Resume fulfillment', 'orders:resume'),
+    orderButton('Update activity', 'home:activity'),
+    orderButton('Update stock', 'stock:start')
+  ]);
+}
+
 async function showActivity(chat) {
   const history = (store.get('telegramFeedActivity') || []).slice(0, 8);
   return telegramReply(chat, history.length ? 'Recent Jumia updates. Tap one for details.' : 'No recorded updates yet.',
@@ -527,9 +544,10 @@ async function pollTelegram() {
           continue;
         }
         const profit = !callback && message.text?.trim().match(/^\/profit(?:\s+(.+))?$/);
-        if (['home:activity', 'home:profit'].includes(action) || profit) {
+        if (['home:activity', 'home:profit', 'home:attention'].includes(action) || profit) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          if (action === 'home:activity') await showActivity(message.chat.id);
+          if (action === 'home:attention') await showNeedsAttention(message.chat.id);
+          else if (action === 'home:activity') await showActivity(message.chat.id);
           else await telegramReply(message.chat.id, calculateProfit(profit?.[1]));
           continue;
         }
@@ -714,7 +732,6 @@ let stopped = false, timer, running = Promise.resolve();
 async function tick() {
   if (stopped) return;
   running = (async () => {
-    if (telegramEnabled) await scanStockWatches();
     try { await monitor.scan(); } catch (e) { console.error('Order polling failed:', e.message); }
     try { await monitor.checkFeeds(); } catch (e) { console.error('Feed polling failed:', e.message); }
     if (telegramEnabled) {
@@ -726,6 +743,7 @@ async function tick() {
       try { await monitor.deliver(); } catch { console.error('Order alert delivery deferred'); }
     }
     if (wa.online) await deliverOrderPhotos().catch(() => console.error('WhatsApp photo delivery deferred'));
+    if (telegramEnabled) await scanStockWatches();
   })();
   await running;
   if (!stopped) timer = setTimeout(tick, c.pollSeconds * 1000);
