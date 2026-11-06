@@ -431,19 +431,24 @@ async function handleFulfillment(chat, action, tracking, scope) {
     if (!scope) rememberFulfillment(state.order);
     let result;
     try {
-      result = await orderApi.request('/v2/orders/pack', { method: 'POST', body: { packages: [{
-        orderItems: state.ids, shipmentProviderId: state.provider.id,
-        ...(state.tracking ? { trackingCode: state.tracking } : {})
-      }] } });
+      const shipmentProviderId = state.provider.id;
+      const path = state.provider.trackingRequired ? '/v2/orders/pack' : '/orders/pack';
+      const body = state.provider.trackingRequired
+        ? { packages: [{ orderItems: state.ids, shipmentProviderId, trackingCode: state.tracking }] }
+        : { orderItems: state.ids.map(id => ({ id, shipmentProviderId })) };
+      result = await orderApi.request(path, { method: 'POST', body });
     } catch (error) {
       await telegramReply(chat, 'Jumia did not confirm packing. ' + error.message +
         '\nReopening the order to check the current status.', back);
       try { return await refresh(state.order); }
       catch { return telegramReply(chat, 'Jumia is still unavailable. Tap Refresh order to check its status before trying to pack again.', back); }
     }
-    const packed = result.success?.packages?.find(entry => state.ids.every(id => entry.orderItems?.includes(id)));
-    return telegramReply(chat, packed && !result.error?.packages?.length
-      ? 'Packed. Tracking: ' + (packed.trackingNumber || 'pending') + '. Refresh to mark Ready to Ship.'
+    const packages = result.success?.packages || [];
+    const packedIds = new Set(packages.flatMap(entry => entry.orderItems || []));
+    const trackingNumbers = [...new Set(packages.map(entry => entry.trackingNumber).filter(Boolean))];
+    return telegramReply(chat, state.ids.every(id => packedIds.has(id)) &&
+      !result.error?.packages?.length && !result.error?.orderItems?.length
+      ? 'Packed. Tracking: ' + (trackingNumbers.join(', ') || 'pending') + '. Refresh to mark Ready to Ship.'
       : 'Jumia did not confirm every item as packed. Refresh the order to see what changed.', back);
   }
   if (step === 'submitReady' && state.step === 'confirmReady') {
