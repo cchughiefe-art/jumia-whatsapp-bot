@@ -82,13 +82,17 @@ export class ProductManager {
     const labels = { name:'Send the product name (3–200 characters).', description:'Send an accurate product description (20–10,000 characters).', sellerSku:'Send a unique seller SKU (letters, numbers, hyphen or underscore, max 100).', variation:'Send the colour, size or variation label. For a standalone item, send Standard.', categorySearch:'Send a category keyword. You will choose from Jumia categories.', brandSearch:'Send the actual brand name, or Generic for an unbranded product.', images:'Send 1–8 public HTTPS image links, separated by spaces. The first is the main image. Telegram photo download links contain a secret bot token and cannot be used. No public image-hosting service is configured.', price:'Send the regular selling price in ' + countryCurrency[this.t.config.country] + ' (no currency symbols).', stock:'Send the initial total stock (0–1,000,000).' };
     if (d.step === 'review') return this.preview(user, chat, d);
     if (d.step === 'attribute') {
+      d.attributeMode ||= 'required';
+      d.attributeIndex ||= 0;
+      while (d.attributes[d.attributeIndex] && (d.attributeMode === 'required' ? !d.attributes[d.attributeIndex].mandatory : d.attributes[d.attributeIndex].mandatory)) d.attributeIndex++;
+      this.save(user,d);
       const attribute = d.attributes[d.attributeIndex];
       if (!attribute) { d.step = 'review'; this.save(user,d); return this.preview(user,chat,d); }
       this.t.flows.set(user, { kind:'catalogInput', expires:Date.now()+600000 });
       const options = (attribute.options || []).filter(o => o.status === 'ACTIVE');
-      return this.t.reply(chat, 'Product specification ' + (d.attributeIndex+1) + '/' + d.attributes.length + '\n' + attribute.name + (attribute.mandatory ? ' (required)' : ' (optional)') + '\n' + String(attribute.description || '').slice(0,500) + (attribute.type === 3 ? '\nSend allowed values separated by commas.' : '') + (options.length ? '\nAllowed: ' + options.map(o=>o.name).join(', ').slice(0,2300) : ''), [
+      return this.t.reply(chat, (d.attributeMode === 'required' ? 'Required detail ' : 'Optional detail ') + d.attributes.slice(0,d.attributeIndex+1).filter(a=>d.attributeMode === 'required' ? a.mandatory : !a.mandatory).length + '/' + d.attributes.filter(a=>d.attributeMode === 'required' ? a.mandatory : !a.mandatory).length + '\n' + (attribute.description || attribute.name.replaceAll('_',' ')).slice(0,120) + (attribute.mandatory ? ' (required)' : ' (optional)') + '\n' + String(attribute.description || '').slice(0,500) + (attribute.type === 3 ? '\nSend allowed values separated by commas.' : '') + (options.length ? '\nAllowed: ' + options.map(o=>o.name).join(', ').slice(0,2300) : ''), [
         ...((attribute.type === 4 || attribute.type === 6) ? (attribute.type === 6 ? ['true','false'] : options.slice(0,20).map(o=>o.name)).map(input=>this.t.choice(user,'catalogAttrOption',{ input, draft: d.id, index:d.attributeIndex },input)) : []),
-        ...(!attribute.mandatory ? [this.t.choice(user,'catalogSkip',{ draft:d.id, index:d.attributeIndex },'Skip optional specification')] : []), home
+        ...(!attribute.mandatory ? [this.t.choice(user,'catalogSkip',{ draft:d.id, index:d.attributeIndex },'Skip this detail'), this.t.choice(user,'catalogReview',{draft:d.id},'Finish optional details')] : []), home
       ]);
     }
     this.t.flows.set(user, { kind:'catalogInput', expires:Date.now()+600000 });
@@ -158,6 +162,8 @@ export class ProductManager {
     if(operation==='catalogSubmit')return this.submit(user,chat,value);
     const d=this.draft(user);await this.shop(user,d.shopId,true);
     if(d.id!==value.draft||d.attempted)throw Error('This draft selection expired. Resume your current draft.');
+    if(operation==='catalogOptional'){ d.attributeMode='optional';d.attributeIndex=0;d.step='attribute';this.save(user,d);return this.prompt(user,chat); }
+    if(operation==='catalogReview'){ d.step='review';this.save(user,d);return this.preview(user,chat,d); }
     if(operation==='catalogMore')return this.lookup(user,chat,value.kind,value.keyword,value.page);
     if(operation==='catalogCategory') {
       if(d.step!=='categorySearch')throw Error('Category step changed.');
@@ -174,7 +180,7 @@ export class ProductManager {
     this.t.flows.delete(user);
     const shop=await this.shop(user,d.shopId,true),p=d.data;
     const text=[shop.name,d.mode==='create'?'New product preview':'Product change preview',textValue(p.name),p.sellerSku,'Variation: '+(p.variation||''),'Category: '+(p.category?.name||''),'Brand: '+(p.brand?.name||''),p.price?'Price: '+(d.requestedPrice||p.price).currency+' '+(d.requestedPrice||p.price).value:null,d.mode==='price'?'Existing sale discount will be cleared.':null,p.stock!=null?'Stock: '+p.stock:null,d.status?'Status: '+d.status:null,p.description?'Description: '+textValue(p.description).slice(0,1300):null,(p.attributes||[]).map(a=>a.name+': '+a.value).join('\n').slice(0,1200),p.images?'Images: '+p.images.length:null,'Jumia processes submissions asynchronously. Content remains subject to QC.'].filter(Boolean).join('\n');
-    return this.t.reply(chat,text,[this.t.choice(user,'catalogSubmit',{draft:d.id,hash:fingerprint(d.data),status:d.status},'Confirm product submission'),home]);
+    return this.t.reply(chat,text,[this.t.choice(user,'catalogSubmit',{draft:d.id,hash:fingerprint(d.data),status:d.status},'Confirm product submission'),...((d.attributes||[]).some(a=>!a.mandatory)?[this.t.choice(user,'catalogOptional',{draft:d.id},'Add optional details')]:[]),home]);
   }
   async edit(user,chat,operation,value) {
     const shop=await this.shop(user,value.shopId,true),api=this.t.getApi(shop),{product,variation}=await api.variation(value.sku);

@@ -375,11 +375,12 @@ export class SellerTools {
     const join = input.match(/^\/(?:join\s+|start\s+invite_)([a-f0-9]{24})$/);
     const toolAction = action.startsWith('tools:');
     const command = input.match(/^\/(digest|remind|plan_set|default_plan|grant_plan|reply_ticket|close_ticket)(?:\s+(.*))?$/s);
+    if (action && !toolAction) this.flows.delete(user);
     const flow = this.flows.get(user);
     const legacyStaff = this.config.shopId && (this.store.get('staff:' + this.config.shopId) || []).some(entry => entry.id === user);
     const newStart = (/^\/start(?:\s|$)/.test(input) || action === 'home:menu') && user !== this.owner &&
       !legacyStaff && !(this.store.get('sellerMembership:' + user) || []).length;
-    if (!toolAction && !join && !command && !newStart && !(flow && !input.startsWith('/')) && input !== '/tools') return false;
+    if (!toolAction && !join && !command && !newStart && !(flow && !action && !input.startsWith('/')) && input !== '/tools') return false;
     if (updateId !== undefined && !this.store.acceptMessage('telegram:' + updateId)) return true;
     if (toolAction) this.flows.delete(user);
     if (action && callbackId) await this.telegram('answerCallbackQuery', { callback_query_id: callbackId }).catch(() => {});
@@ -388,7 +389,8 @@ export class SellerTools {
       if (newStart) { await this.menu(user, chat); return true; }
       if (command) { await this.command(user, chat, command[1], command[2] || ''); return true; }
       if (input === '/tools') { await this.menu(user, chat); return true; }
-      if (!toolAction && flow) {
+      if (!toolAction && !action && flow) {
+        if (!input.trim()) { await this.reply(chat, 'This step needs a text reply. Use the buttons to leave this form or send the requested value.', [home]); return true; }
         if (flow.expires <= Date.now()) { this.flows.delete(user); throw new Error('This step expired. Open Seller tools again.'); }
         if (flow.kind === 'catalogInput') await this.catalog.input(user, chat, input);
         if (flow.kind === 'search') await this.search(user, chat, flow, input);

@@ -84,12 +84,12 @@ const startMenu = [
   [{ text: '↪️ Resume fulfillment', callback_data: 'orders:resume' },
    { text: '🩺 Connection status', callback_data: 'home:health' }],
   [{ text: '📋 Activity', callback_data: 'home:activity' },
-   { text: 'Seller setup', callback_data: 'home:setup' }]
+   { text: '🛍 Manage products', callback_data: 'tools:catalog' }]
 ];
 const homeButton = [{ text: '🏠 Dashboard', callback_data: 'home:menu' }];
 const needsAttention = [{ text: 'Needs attention', callback_data: 'home:attention' }];
 startMenu.unshift(needsAttention);
-startMenu.push([{ text: 'Seller tools and setup', callback_data: 'tools:home' }]);
+startMenu.push([{ text: '⚙️ Settings and seller tools', callback_data: 'tools:home' }]);
 const homeText = '🏪 Jumia Seller Dashboard\n\nChoose what you want to do below. New order alerts arrive on WhatsApp.\n\nType /help for the full command list.';
 
 function stockButtons(choices) {
@@ -771,6 +771,7 @@ async function scanSellerAlerts() {
 async function sellerDashboard(user, chat, action, args = []) {
   const memberships = store.get('sellerMembership:' + user) || [];
   const shops = memberships.map(key => store.get(key)).filter(shop => shop && (shop.owner === user || ['viewer', 'packing'].includes(shop.staff?.[user])));
+  if (['home:menu', '/start', '/menu', '/shops'].includes(action)) action = 'seller:shops';
   const [, operation, key, argument] = action.split(':');
   const selection = ['item', 'fulfill'].includes(operation) ? sellerOrderLinks.get(key) : undefined;
   if (['item', 'fulfill'].includes(operation) && (!selection || selection.user !== user || selection.expires <= Date.now())) {
@@ -818,9 +819,9 @@ async function sellerDashboard(user, chat, action, args = []) {
     sellerTools.record(user, shop.id, 'Staff access changed', id + ' · ' + access);
     return telegramReply(chat, shop.name + ' · Staff access ' + (access === 'off' ? 'removed' : 'saved: ' + access), back);
   }
-  if (!operation || operation === 'shops' || operation === 'open') return telegramReply(chat, shop.name + (role === 'owner' ? '\nManage staff: /shop_staff ' + shop.id + ' TELEGRAM_ID viewer|packing|off' : ''), [
+  if (!operation || operation === 'shops' || operation === 'open') return telegramReply(chat, shop.name + '\nChoose what you want to manage.', [
     orderButton('Recent orders', 'seller:orders:' + shop.id),
-    ...(role === 'owner' ? [orderButton('Update stock', 'seller:stock:' + shop.id), orderButton('WhatsApp alerts', 'seller:alerts:' + shop.id)] : []), orderButton('Seller tools', 'tools:home'), ...back
+    ...(role === 'owner' ? [orderButton('Manage products', 'tools:catalog'), orderButton('Update stock', 'tools:search'), orderButton('WhatsApp alerts', 'seller:alerts:' + shop.id), orderButton('Staff access', 'tools:staff')] : []), orderButton('Seller tools', 'tools:home'), ...back
   ]);
   if (!['orders', 'item', 'fulfill', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
   const sellerApi = sellerShopApi(shop);

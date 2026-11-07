@@ -36,7 +36,7 @@ async function createPreview(f) {
   for(const input of ['Phone back glass','A replacement blue glass panel for compatible phones.','NEW-GLASS','Blue','Phone'])await f.tools.handle(user,user,input);
   await f.tap('Accessories');await f.tools.handle(user,user,'Generic');await f.tap('Generic');
   for(const input of ['https://example.com/glass.jpg','6500','10','0.05','Blue'])await f.tools.handle(user,user,input);
-  await f.tap('Skip optional');assert.match(f.replies.at(-1).text,/New product preview/);
+  assert.match(f.replies.at(-1).text,/New product preview/);
 }
 test('guided creation builds category-specific local currency payload and submits once',async t=>{
   const f=fixture(t);await createPreview(f);
@@ -93,7 +93,26 @@ test('local price changes preserve a different global currency offer',async t=>{
 test('brand and specification editors preserve immutable fields and revalidate values',async t=>{
   const f=fixture(t);f.current.product.attributeSetId=attributeId;
   await f.tools.catalog.edit(user,user,'catalogEdit',{shopId,id:variantId,sku:'GLASS',field:'attributes'});
-  await f.tools.handle(user,user,'0.1');await f.tools.handle(user,user,'Blue');await f.tap('Skip optional');await f.tap('Confirm');
+  await f.tools.handle(user,user,'0.1');await f.tools.handle(user,user,'Blue');await f.tap('Confirm');
   let p=f.requests.filter(r=>r.options.method==='POST').at(-1).options.body.products[0];assert.equal(p.attributes[0].value,'0.1');assert.deepEqual(p.category,f.current.product.category);
   await f.tools.catalog.edit(user,user,'catalogEdit',{shopId,id:variantId,sku:'GLASS',field:'brand'});await f.tools.handle(user,user,'Generic');await f.tap('Generic');await f.tap('Confirm');p=f.requests.filter(r=>r.options.method==='POST').at(-1).options.body.products[0];assert.equal(p.brand.code,1);assert.deepEqual(p.images,f.current.product.images);
+});
+
+test('required details skip the optional catalog list and optional editing is opt-in',async t=>{
+  const f=fixture(t);f.attributes.unshift({name:'blender_type',description:'Blender Type',type:0,mandatory:false});
+  await createPreview(f);
+  assert.equal(f.replies.some(r=>/blender_type|Blender Type/.test(r.text)),false);
+  assert.equal(f.replies.some(r=>/Required detail 1\/2/.test(r.text)),true);
+  await f.tap('Add optional');assert.match(f.replies.at(-1).text,/Blender Type/);
+  await f.tap('Finish optional');assert.match(f.replies.at(-1).text,/New product preview/);
+});
+test('product form ignores navigation callbacks instead of validating an empty value',async t=>{
+  const f=fixture(t);await f.tools.catalog.begin(user,user,{shopId});
+  f.tools.flows.set(user,{kind:'catalogInput',expires:Date.now()+600000});
+  const handled=await f.tools.handle(user,user,'','home:menu');
+  assert.equal(handled,false);assert.equal(f.tools.flows.has(user),false);
+  assert.equal(f.replies.some(r=>/Enter a value up to/.test(r.text)),false);
+  await f.tools.catalog.prompt(user,user);await f.tools.handle(user,user,'');
+  assert.match(f.replies.at(-1).text,/text reply/);assert.equal(f.tools.flows.has(user),true);
+  await f.tools.handle(user,user,'','tools:catalog');assert.match(f.replies.at(-1).text,/Manage products/);
 });

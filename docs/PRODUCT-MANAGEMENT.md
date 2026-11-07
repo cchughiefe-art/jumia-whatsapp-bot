@@ -5,7 +5,7 @@ Entry: `/tools` → **Manage / add products** → choose a connected shop. Singl
 ## Included
 
 - Paginated catalog browsing and product search with image/current stock cards.
-- New-product wizard: name, description, unique seller SKU, variation, live Jumia leaf-category selection, live brand selection, image URLs, explicit local-currency regular price, initial stock, category-specific required and optional specifications, preview and confirmation.
+- New-product wizard: name, description, unique seller SKU, variation, live Jumia leaf-category selection, live brand selection, image URLs, explicit local-currency regular price, initial stock, category-specific required specifications, preview and confirmation. Optional specifications are skipped by default and available through Add optional details on the preview; Finish optional details exits that list immediately.
 - Existing products: name, description, variation, specifications and brand editing; price changes; activation/deactivation; existing stock flow.
 - Encrypted drafts persist for 24 hours and can be resumed. Buttons expire after ten minutes and belong to the initiating user.
 - Category requirements are reloaded before creation or specification updates. Product identity and content snapshots are rechecked before edits. Duplicate creation SKUs are rejected. A persisted attempt marker blocks automatic replay after ambiguous writes, including after process restart. A new SKU is needed only for a genuinely different product; resolve uncertain submissions with Jumia before reusing one.

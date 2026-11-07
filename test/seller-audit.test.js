@@ -71,7 +71,7 @@ function harness(t, realLimiter = false) {
     store, api, wa, c, stop: telegramStop, pollTelegram, configureAccountAlerts,
     configureSellerAlerts, scanSellerAlerts, deliverOrderPhotos, deliverOrderNotices,
     sellerDashboard, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment,
-    fulfillmentSessions, sendWhatsAppNotice, itemMoney
+    fulfillmentSessions, sendWhatsAppNotice, itemMoney, sellerTools
   };`, context);
   const app = context.audit;
   app.store.set('oauth', { access_token: 'owner-access', refresh_token: 'owner-refresh', expiresAt: Date.now() + 3600000 });
@@ -121,7 +121,8 @@ test('seller Dashboard and /menu route to seller shops without exposing legacy o
   await h.dispatch([{ action: 'home:menu' }, { text: '/menu' }]);
   assert.equal(h.replies.filter(entry => entry.method === 'sendMessage').length, 2);
   assert.match(textReplies(h), /Shop A/);
-  assert.doesNotMatch(textReplies(h), /Jumia Seller Dashboard/);
+  assert.doesNotMatch(textReplies(h), /Jumia Seller Dashboard|Unknown shop action/);
+  assert.doesNotMatch(textReplies(h), /Manage staff:|TELEGRAM_ID/);
 });
 
 test('staff accepts real Telegram IDs; viewer cannot write stock or pack; revocation takes effect', async t => {
@@ -506,4 +507,17 @@ test('Ready to Ship requires the current selected package and submits only once'
   const product = await h.app.wa.handle(h.app.c.ownerPhone, '!j product IPHONE12-BACK-GLASS-BLACK');
   assert.equal(requested, 'IPHONE12-BACK-GLASS-BLACK');
   assert.match(product, /IPHONE12-BACK-GLASS-BLACK/);
+});
+
+test('seller Dashboard exits an active product form and opens the connected shop', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  h.app.sellerTools.flows.set(user,{kind:'catalogInput',expires:Date.now()+600000});
+  await h.dispatch([{action:'home:menu'}]);
+  assert.match(textReplies(h),/Shop A/);assert.doesNotMatch(textReplies(h),/Unknown shop action|Enter a value/);
+  assert.equal(h.app.sellerTools.flows.has(user),false);
+});
+test('seller WhatsApp alert button routes to alert settings', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  await h.dispatch([{action:'seller:alerts:'+shopA}]);
+  assert.doesNotMatch(textReplies(h),/Unknown shop action/);assert.match(textReplies(h),/WhatsApp/);
 });
