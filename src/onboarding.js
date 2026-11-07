@@ -5,7 +5,7 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const ttl = 10 * 60 * 1000;
 
-export function createOnboarding(store, existingShop) {
+export function createOnboarding(store, existingShop, reservedShops = async () => new Set(existingShop ? [existingShop.toLowerCase()] : [])) {
   const sessions = new Map();
   function begin(user) {
     for (const [id, session] of sessions) if (session.expires <= Date.now()) sessions.delete(id);
@@ -19,6 +19,7 @@ export function createOnboarding(store, existingShop) {
     if (!session || session.used || session.expires <= Date.now()) return 'Setup expired. Send /connect again.';
     session.used = true;
     if (!clientId || clientId.length > 200 || !refreshToken || refreshToken.length > 12000) return 'Invalid credential format. Send /connect again.';
+    const reserved = await reservedShops();
     const values = new Map();
     const api = new Jumia({ clientId, refreshToken }, values);
     const shops = [];
@@ -34,7 +35,7 @@ export function createOnboarding(store, existingShop) {
     if (sessions.get(user) !== session || session.expires <= Date.now()) return 'Setup expired. Send /connect again.';
     if (!shops.length) return 'Jumia returned no authorized shops. Check Vendor Center permissions.';
     const code = randomBytes(8).toString('hex');
-    Object.assign(session, { clientId, oauth: values.get('oauth'), shops, codeHash: digest(code) });
+    Object.assign(session, { reserved, clientId, oauth: values.get('oauth'), shops, codeHash: digest(code) });
     return choose(user, code);
   }
 
@@ -50,7 +51,7 @@ export function createOnboarding(store, existingShop) {
       if (!shop) return 'Choose a number from the shop list.';
       const shopKey = 'sellerShop:' + shop.id.toLowerCase();
       const saved = store.get(shopKey);
-      if (shop.id.toLowerCase() === existingShop?.toLowerCase() || (saved && saved.owner !== user)) return 'That shop already has an owner on this bot.';
+      if (pending.reserved?.has(shop.id.toLowerCase()) || shop.id.toLowerCase() === existingShop?.toLowerCase() || (saved && saved.owner !== user)) return 'That shop already has an owner on this bot.';
       const credentialKey = 'sellerCredential:' + user + ':' + digest(pending.clientId);
       store.set(credentialKey, { clientId: pending.clientId, oauth: pending.oauth });
       store.set(shopKey, { ...saved, ...shop, owner: user, credentialKey });
