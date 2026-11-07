@@ -34,7 +34,7 @@ export class Jumia {
     try { return await this.refreshing; } finally { this.refreshing = null; }
   }
   async request(path, { method = 'GET', query = {}, body } = {}) {
-    if (!/^\/(orders(?:\/items|\/pack|\/shipment-providers|\/ready-to-ship|\/print-labels)?|v2\/orders\/pack|shops|catalog\/(?:products|stock)|feeds\/(?:[a-zA-Z0-9-]+|products\/(?:stock|price|status)))$/.test(path)) throw new Error('Endpoint not allowlisted');
+    if (!/^\/(orders(?:\/items|\/pack|\/shipment-providers|\/ready-to-ship|\/print-labels)?|v2\/orders\/pack|shops|catalog\/(?:products|stock|brands|categories|attribute-sets\/[a-fA-F0-9-]{36})|feeds\/(?:[a-zA-Z0-9-]+|products\/(?:stock|price|status|create|update)))$/.test(path)) throw new Error('Endpoint not allowlisted');
     const url = new URL(path, 'https://vendor-api.jumia.com');
     for (const [k, v] of Object.entries(query)) for (const value of Array.isArray(v) ? v : [v]) if (value !== undefined && value !== '') url.searchParams.append(k, value);
     const packing = method === 'POST' && (path === '/orders/pack' || path === '/v2/orders/pack');

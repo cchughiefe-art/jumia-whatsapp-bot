@@ -1,3 +1,4 @@
+import { ProductManager } from './product-manager.js';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { arrangeLabels } from './label-layouts.js';
 import { apiDate } from './jumia.js';
@@ -11,7 +12,7 @@ const community = { name: 'Community', shops: 50, staff: 20, days: 0, price: 0 }
 
 export class SellerTools {
   constructor(deps) {
-    Object.assign(this, deps); this.flows = new Map(); this.links = new Map(); this.nextCheck = 0; this.feedOffset = 0;
+    Object.assign(this, deps); this.catalog = new ProductManager(this); this.flows = new Map(); this.links = new Map(); this.nextCheck = 0; this.feedOffset = 0;
     if (!this.store.get('serviceBillingMigrated')) {
       this.store.transaction(() => {
         for (const { k } of this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerMembership:%'").all()) {
@@ -94,7 +95,7 @@ export class SellerTools {
     const shops = await this.shops(user);
     const name = shops.length ? shops.length + ' connected shop' + (shops.length === 1 ? '' : 's') : 'Connect your first Jumia shop';
     return this.reply(chat, 'Seller tools\n' + name, [
-      row('Connect Jumia / add another shop', 'connect'), row('Find a product', 'search'), row('Orders and packing', 'orders'),
+      row('Connect Jumia / add another shop', 'connect'), row('Manage / add products', 'catalog'), row('Find a product', 'search'), row('Orders and packing', 'orders'),
       row('WhatsApp alerts for all my shops', 'whatsapp'), row('Daily summary and reminders', 'schedule'),
       row('Shipping label sheet', 'labels'), row('Connection recovery', 'health'), row('Staff access', 'staff'), row('Saved drop-off centre', 'dropoff'),
       row('Action history', 'history'), row('Plans and subscriptions', 'plans'), row('Support', 'support'),
@@ -109,6 +110,7 @@ export class SellerTools {
     return this.reply(chat, 'Choose a shop', [...shops.map(shop => this.choice(user, kind, shop.id, shop.name)), home]);
   }
   async openShop(user, chat, kind, shop) {
+    if (kind === 'catalog') return this.catalog.menu(user, chat, shop);
     if (kind === 'orders') return this.dashboard(user, chat, 'seller:orders:' + shop.id);
     if (kind === 'search') {
       this.flows.set(user, { kind: 'search', shopId: shop.id, expires: Date.now() + 600000 });
@@ -161,7 +163,15 @@ export class SellerTools {
     const current = await this.stock(value, this.getApi(shop));
     if (value.photo) await this.telegram('sendPhoto', { chat_id: chat, photo: value.photo, caption: value.label.slice(0, 700) }).catch(() => {});
     return this.reply(chat, shop.name + '\n' + value.label + '\nCurrent stock ' + (current ?? 'unavailable'), [
-      ...(shop.owner === user ? [this.choice(user, 'quantity', value, 'Change stock')] : []), row('Search again', 'search'), home
+      ...(shop.owner === user ? [this.choice(user, 'quantity', value, 'Change stock'),
+        this.choice(user,'catalogEdit',{...value,field:'name'},'Edit product name'),
+        this.choice(user,'catalogEdit',{...value,field:'description'},'Edit description'),
+        this.choice(user,'catalogEdit',{...value,field:'variation'},'Edit variation'),
+        this.choice(user,'catalogEdit',{...value,field:'attributes'},'Edit specifications'),
+        this.choice(user,'catalogEdit',{...value,field:'brand'},'Change brand'),
+        this.choice(user,'catalogPrice',value,'Change price'),
+        this.choice(user,'catalogStatus',{...value,status:'ACTIVE'},'Activate listing'),
+        this.choice(user,'catalogStatus',{...value,status:'INACTIVE'},'Deactivate listing')] : []), row('Search again', 'search'), home
     ]);
   }
   async stockConfirm(user, chat, draft) {
@@ -380,6 +390,7 @@ export class SellerTools {
       if (input === '/tools') { await this.menu(user, chat); return true; }
       if (!toolAction && flow) {
         if (flow.expires <= Date.now()) { this.flows.delete(user); throw new Error('This step expired. Open Seller tools again.'); }
+        if (flow.kind === 'catalogInput') await this.catalog.input(user, chat, input);
         if (flow.kind === 'search') await this.search(user, chat, flow, input);
         if (flow.kind === 'whatsapp') {
           this.flows.delete(user);
@@ -410,7 +421,7 @@ export class SellerTools {
       else if (operation === 'connect') {
         this.begin(user);
         await this.reply(chat, 'Connect Jumia\nOpen Vendor Center API settings and copy your Client ID and Refresh Token.\n\nSend /credentials CLIENT_ID REFRESH_TOKEN here. The message is deleted before verification. Setup expires in 10 minutes.', [home]);
-      } else if (['search', 'orders'].includes(operation) && !key) await this.pickShop(user, chat, operation);
+      } else if (['catalog', 'search', 'orders'].includes(operation) && !key) await this.pickShop(user, chat, operation);
       else if (['staff', 'disconnect', 'dropoff'].includes(operation) && !key) await this.pickShop(user, chat, operation, true);
       else if (operation === 'whatsapp') {
         this.flows.set(user, { kind: 'whatsapp', expires: Date.now() + 300000 });
@@ -440,10 +451,11 @@ export class SellerTools {
         const link = this.links.get(key);
         if (!link || link.user !== user || link.kind !== operation || link.expires <= Date.now()) throw new Error('This button expired. Open Seller tools again.');
         const value = link.value;
-        if (['search', 'orders', 'staff', 'disconnect', 'dropoff'].includes(operation)) {
+        if (['catalog', 'search', 'orders', 'staff', 'disconnect', 'dropoff'].includes(operation)) {
           const shop = (await this.shops(user)).find(shop => shop.id === value && (!['staff', 'disconnect', 'dropoff'].includes(operation) || shop.owner === user));
           if (!shop) throw new Error('This shop is not available to your account.');
           await this.openShop(user, chat, operation, shop);
+        } else if (operation.startsWith('catalog')) { await this.catalog.select(user, chat, operation, value);
         } else if (operation === 'clearDropoff') {
           const shop = (await this.shops(user)).find(shop => shop.id === value && shop.owner === user);
           if (!shop) throw new Error('Only the shop owner can change this setting.');
@@ -519,9 +531,9 @@ export class SellerTools {
         this.store.transaction(() => {
           this.store.set(k, { ...update, terminalAt: Date.now(), failed });
           this.store.set('serviceNotice:' + id, { user: update.user, shopId: shop.id,
-            text: shop.name + '\nStock update ' + (failed ? 'failed or partly failed' : 'completed') + '\n' + update.variant.sku + ' · requested ' + update.target });
+            text: shop.name + '\n' + (update.kind || 'Stock update') + ' ' + (failed ? 'failed or partly failed' : 'completed') + '\n' + update.variant.sku + (update.target !== '' ? ' · requested ' + update.target : '') });
         });
-        this.record(update.user, shop.id, failed ? 'Stock update failed' : 'Stock update completed', update.variant.sku);
+        this.record(update.user, shop.id, (update.kind || 'Stock update') + (failed ? ' failed' : ' completed'), update.variant.sku);
       } catch { console.error('Seller feed status check deferred'); }
     }
   }

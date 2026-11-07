@@ -1,0 +1,244 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
+const home = [{ text: 'Products', callback_data: 'tools:catalog' }];
+const countryCurrency = { NG: 'NGN', GH: 'GHS', KE: 'KES', EG: 'EGP', MA: 'MAD', CI: 'XOF', SN: 'XOF', UG: 'UGX', DZ: 'DZD', TN: 'TND', ZA: 'ZAR' };
+const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const textValue = value => typeof value === 'string' ? value : value?.value || '';
+const escapeHtml = value => value.replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+export function imageUrls(input) {
+  const urls = input.trim().split(/\s+/);
+  if (!urls.length || urls.length > 8) throw Error('Send 1–8 public HTTPS image links, separated by spaces.');
+  for (const value of urls) {
+    let url; try { url = new URL(value); } catch { throw Error('Each image needs a valid public HTTPS link.'); }
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || isIP(url.hostname.replace(/[\[\]]/g, '')) ||
+      !url.hostname.includes('.') || /(^|\.)(localhost|local|internal)$/.test(url.hostname) || url.hostname === 'api.telegram.org' || value.length > 1800) throw Error('Use public HTTPS image links without credentials or Telegram bot tokens.');
+  }
+  return [...new Set(urls)].map((url, index) => ({ url, primary: index === 0 }));
+}
+export function attributeValue(attribute, input) {
+  const value = input.trim(), type = Number(attribute.type), rules = attribute.validations || {};
+  if (!value || value.length > 10000) throw Error('Enter a value up to 10,000 characters.');
+  if (rules.minLength != null && value.length < rules.minLength) throw Error('Minimum length is ' + rules.minLength + '.');
+  if (rules.maxLength != null && value.length > rules.maxLength) throw Error('Maximum length is ' + rules.maxLength + '.');
+  if ([2,8].includes(type)) {
+    if (!/^-?\d+(?:\.\d+)?$/.test(value) || !Number.isFinite(Number(value)) || (type === 2 && !Number.isInteger(Number(value)))) throw Error('Enter a valid ' + (type === 2 ? 'whole' : 'decimal') + ' number.');
+    if (rules.notZeroOrNegative && Number(value) <= 0) throw Error('The value must be greater than zero.');
+    if (rules.decimalPlaces != null && (value.split('.')[1]?.length || 0) > rules.decimalPlaces) throw Error('Too many decimal places.');
+    if (rules.percentage && (Number(value) < 0 || Number(value) > 100)) throw Error('Enter a percentage from 0 to 100.');
+  }
+  if (type === 6 && !['true','false'].includes(value.toLowerCase())) throw Error('Enter true or false.');
+  if (type === 5 && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0,10) !== value)) throw Error('Enter a valid date as YYYY-MM-DD.');
+  if (type === 7 && !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?$/.test(value)) throw Error('Enter YYYY-MM-DD HH:mm.');
+  if ([3,4].includes(type)) {
+    const options = (attribute.options || []).filter(option => option.status === 'ACTIVE').map(option => option.name);
+    const selected = type === 3 ? value.split(',').map(x => x.trim()) : [value];
+    if (!selected.every(v => options.includes(v))) throw Error('Choose an active allowed value' + (type === 3 ? ' (comma-separated).' : '.'));
+  }
+  return type === 6 ? value.toLowerCase() : value;
+}
+export class ProductManager {
+  constructor(tools) { this.t = tools; this.busy = new Set(); }
+  async shop(user, id, write = false) {
+    const shop = (await this.t.shops(user)).find(s => s.id === id && (!write || s.owner === user));
+    if (!shop) throw Error(write ? 'Only the shop owner can manage products.' : 'Shop access changed.');
+    if (write && this.t.writeError(user)) throw Error(this.t.writeError(user));
+    return shop;
+  }
+  key(user) { return 'productDraft:' + user; }
+  save(user, draft) { this.t.store.set(this.key(user), { ...draft, expires: Date.now() + 86400000 }); }
+  draft(user) {
+    const draft = this.t.store.get(this.key(user));
+    if (!draft || draft.expires < Date.now()) throw Error('No current draft. Start Add product again.');
+    return draft;
+  }
+  async menu(user, chat, shop) {
+    return this.t.reply(chat, shop.name + '\nManage products', [
+      this.t.choice(user, 'catalogList', { shopId: shop.id }, 'Browse products'),
+      this.t.choice(user, 'search', shop.id, 'Search products'),
+      ...(shop.owner === user ? [this.t.choice(user, 'catalogNew', { shopId: shop.id }, 'Add a product'),
+        this.t.choice(user, 'catalogResume', { shopId: shop.id }, 'Resume product draft')] : []),
+      [{ text: 'Seller tools', callback_data: 'tools:home' }]
+    ]);
+  }
+  async list(user, chat, value) {
+    const shop = await this.shop(user, value.shopId), api = this.t.getApi(shop);
+    const result = await api.request('/catalog/products', { query: { shopId: shop.id, size: 10, token: value.token } });
+    if (!Array.isArray(result.products)) throw Error('Jumia did not return a product list.');
+    const buttons = result.products.flatMap(product => (product.variations || []).slice(0, 20).map(variation => {
+      const item = { shopId: shop.id, id: variation.id, sku: variation.sellerSku, label: [textValue(product.name), variation.variation, variation.sellerSku].filter(Boolean).join(' · '), photo: this.t.photo(product, variation) };
+      return this.t.choice(user, 'product', item, item.label);
+    })).slice(0,40);
+    if (result.nextToken && result.nextToken !== value.token) buttons.push(this.t.choice(user, 'catalogList', { shopId: shop.id, token: result.nextToken }, 'Next page'));
+    return this.t.reply(chat, shop.name + '\n' + (buttons.length ? 'Choose a product.' : 'No products found.'), [...buttons, home]);
+  }
+  async begin(user, chat, value) {
+    const shop = await this.shop(user, value.shopId, true);
+    this.save(user, { id: randomUUID(), shopId: shop.id, mode: 'create', step: 'name', data: { attributes: [] } });
+    return this.prompt(user, chat);
+  }
+  async prompt(user, chat) {
+    const d = this.draft(user); await this.shop(user, d.shopId, true);
+    if (d.submitted || d.attempted) return this.t.reply(chat, 'This draft has already been submitted or its submission is uncertain. Check Latest update before starting another product with the same SKU.', [home]);
+    const labels = { name:'Send the product name (3–200 characters).', description:'Send an accurate product description (20–10,000 characters).', sellerSku:'Send a unique seller SKU (letters, numbers, hyphen or underscore, max 100).', variation:'Send the colour, size or variation label. For a standalone item, send Standard.', categorySearch:'Send a category keyword. You will choose from Jumia categories.', brandSearch:'Send the actual brand name, or Generic for an unbranded product.', images:'Send 1–8 public HTTPS image links, separated by spaces. The first is the main image. Telegram photo download links contain a secret bot token and cannot be used. No public image-hosting service is configured.', price:'Send the regular selling price in ' + countryCurrency[this.t.config.country] + ' (no currency symbols).', stock:'Send the initial total stock (0–1,000,000).' };
+    if (d.step === 'review') return this.preview(user, chat, d);
+    if (d.step === 'attribute') {
+      const attribute = d.attributes[d.attributeIndex];
+      if (!attribute) { d.step = 'review'; this.save(user,d); return this.preview(user,chat,d); }
+      this.t.flows.set(user, { kind:'catalogInput', expires:Date.now()+600000 });
+      const options = (attribute.options || []).filter(o => o.status === 'ACTIVE');
+      return this.t.reply(chat, 'Product specification ' + (d.attributeIndex+1) + '/' + d.attributes.length + '\n' + attribute.name + (attribute.mandatory ? ' (required)' : ' (optional)') + '\n' + String(attribute.description || '').slice(0,500) + (attribute.type === 3 ? '\nSend allowed values separated by commas.' : '') + (options.length ? '\nAllowed: ' + options.map(o=>o.name).join(', ').slice(0,2300) : ''), [
+        ...((attribute.type === 4 || attribute.type === 6) ? (attribute.type === 6 ? ['true','false'] : options.slice(0,20).map(o=>o.name)).map(input=>this.t.choice(user,'catalogAttrOption',{ input, draft: d.id, index:d.attributeIndex },input)) : []),
+        ...(!attribute.mandatory ? [this.t.choice(user,'catalogSkip',{ draft:d.id, index:d.attributeIndex },'Skip optional specification')] : []), home
+      ]);
+    }
+    this.t.flows.set(user, { kind:'catalogInput', expires:Date.now()+600000 });
+    return this.t.reply(chat, (d.mode === 'update' ? 'Edit product\n' : 'Add product\n') + labels[d.step], [home]);
+  }
+  async references(api, kind, keyword, page = 1) {
+    const key = 'catalogReference:' + kind + ':' + page;
+    let cached = this.t.store.get(key);
+    if (!cached || cached.at < Date.now()-3600000) {
+      const result = await api.request('/catalog/' + kind, { query: { page, ...(kind === 'categories' ? { size:100 } : {}) } });
+      if (!Array.isArray(result[kind]) || !Number.isInteger(result.page?.totalOfPages)) throw Error('Jumia did not return valid ' + kind + '.');
+      cached={ rows:result[kind], pages:result.page.totalOfPages, at:Date.now() }; this.t.store.set(key,cached);
+    }
+    return { ...cached, rows:cached.rows.filter(item => (kind !== 'categories' || (!item.hasChildren && item.attributeSet?.sid)) && [item.name,item.completePath].join(' ').toLowerCase().includes(keyword.toLowerCase())) };
+  }
+  async lookup(user,chat,kind,keyword,start=1) {
+    const d=this.draft(user),shop=await this.shop(user,d.shopId,true),api=this.t.getApi(shop);
+    if (!keyword || keyword.length>100) throw Error('Send a search term up to 100 characters.');
+    let page=start, result, rows=[];
+    for(let i=0;i<10;i++,page++) { result=await this.references(api,kind,keyword,page); rows.push(...result.rows); if(rows.length>=15||page>=result.pages) break; }
+    const operation=kind==='categories'?'catalogCategory':'catalogBrand';
+    const buttons=rows.slice(0,30).map(item=>this.t.choice(user,operation,{item,draft:d.id},kind==='categories'?(item.completePath || item.name):item.name));
+    if(page<result.pages)buttons.push(this.t.choice(user,'catalogMore',{kind,keyword,page:page+1,draft:d.id},'Search more pages'));
+    return this.t.reply(chat,(rows.length?'Choose the matching '+kind+'.':'No match in these pages. Try another keyword or search more.')+'\nSearch: '+keyword,[...buttons,home]);
+  }
+  async input(user,chat,input) {
+    const d=this.draft(user); await this.shop(user,d.shopId,true);
+    if(d.attempted)throw Error('Submission already attempted. Check the update status.');
+    if(d.step==='categorySearch'||d.step==='brandSearch') return this.lookup(user,chat,d.step==='categorySearch'?'categories':'brands',input);
+    if(d.step==='attribute') {
+      const a=d.attributes[d.attributeIndex];
+      if(!a)throw Error('Specification selection expired.');
+      const v=attributeValue(a,input);
+      d.data.attributes=d.data.attributes.filter(x=>x.name!==a.name);d.data.attributes.push({name:a.name,value:v});
+      if(a.name==='name')d.data.name={value:v}; if(a.name==='description')d.data.description={value:v};if(a.variation||a.name==='variation')d.data.variation=v;
+      d.attributeIndex++;this.save(user,d);return this.prompt(user,chat);
+    }
+    const steps=['name','description','sellerSku','variation','categorySearch','brandSearch','images','price','stock'];
+    if(d.step==='name'||d.step==='description') {
+      const min=d.step==='name'?3:20,max=d.step==='name'?200:10000;
+      if(input.length<min||input.length>max)throw Error('Enter '+min+'–'+max+' characters.');
+      d.data[d.step]={value:d.step==='description'?escapeHtml(input):input};
+      if(d.mode==='update')d.data.attributes=d.data.attributes.map(a=>a.name===d.step?{...a,value:d.data[d.step].value}:a);
+    } else if(d.step==='sellerSku') {
+      if(!/^[A-Za-z0-9_-]{1,100}$/.test(input))throw Error('Use letters, numbers, hyphen or underscore (max 100).');
+      d.data.sellerSku=input;d.data.parentSku=input;
+    } else if(d.step==='variation') { if(!input||input.length>100)throw Error('Enter a variation up to 100 characters.');d.data.variation=input; if(d.mode==='update')d.data.attributes=d.data.attributes.map(a=>a.name==='variation'?{...a,value:input}:a); }
+    else if(d.step==='images') d.data.images=imageUrls(input);
+    else if(d.step==='price') {
+      const currency=countryCurrency[this.t.config.country];if(!currency)throw Error('This country currency is not configured.');
+      if(!/^[1-9]\d{0,8}(?:\.\d{1,2})?$/.test(input))throw Error('Enter a positive amount with up to two decimal places.');
+      const localPrice={currency,value:Number(input),...(d.mode==='price'?{salePrice:{value:null,startAt:null,endAt:null}}:{})};
+      d.requestedPrice=localPrice;
+      d.data.price=d.mode==='price' && d.globalPrice ? d.globalPrice : localPrice;
+      d.data.businessClients=[{businessClientCode:this.t.config.businessClient,price:localPrice}];
+    } else if(d.step==='stock') {if(!/^(0|[1-9]\d{0,6})$/.test(input)||Number(input)>1000000)throw Error('Enter whole stock from 0 to 1,000,000.');d.data.stock=Number(input);}
+    else throw Error('Use the product buttons to continue.');
+    d.step=d.mode!=='create'?'review':steps[steps.indexOf(d.step)+1] || 'attribute';
+    if(d.step==='attribute'){d.attributeIndex=0;}
+    this.save(user,d);return this.prompt(user,chat);
+  }
+  async select(user,chat,operation,value) {
+    if(operation==='catalogList')return this.list(user,chat,value);
+    if(operation==='catalogNew')return this.begin(user,chat,value);
+    if(operation==='catalogResume'){const d=this.draft(user);if(d.shopId!==value.shopId)throw Error('Draft belongs to another shop.');return this.prompt(user,chat);}
+    if(operation==='catalogEdit'||operation==='catalogPrice'||operation==='catalogStatus')return this.edit(user,chat,operation,value);
+    if(operation==='catalogSubmit')return this.submit(user,chat,value);
+    const d=this.draft(user);await this.shop(user,d.shopId,true);
+    if(d.id!==value.draft||d.attempted)throw Error('This draft selection expired. Resume your current draft.');
+    if(operation==='catalogMore')return this.lookup(user,chat,value.kind,value.keyword,value.page);
+    if(operation==='catalogCategory') {
+      if(d.step!=='categorySearch')throw Error('Category step changed.');
+      const {item}=value;d.data.category={code:item.code,name:item.name};
+      const result=await this.t.getApi(await this.shop(user,d.shopId,true)).request('/catalog/attribute-sets/'+item.attributeSet.sid);
+      if(!Array.isArray(result.attributes))throw Error('Required category specifications could not be loaded.');
+      d.attributes=result.attributes;d.attributeSet=item.attributeSet.sid;d.step='brandSearch';
+    } else if(operation==='catalogBrand') {if(d.step!=='brandSearch')throw Error('Brand step changed.');d.data.brand={code:Number(value.item.code),name:value.item.name};d.step=d.mode==='create'?'images':'review';}
+    else if(operation==='catalogAttrOption') {if(d.step!=='attribute'||value.index!==d.attributeIndex)throw Error('Specification step changed.');return this.input(user,chat,value.input);}
+    else if(operation==='catalogSkip') {const a=d.attributes[d.attributeIndex];if(d.step!=='attribute'||value.index!==d.attributeIndex||a?.mandatory)throw Error('Required specifications cannot be skipped.');d.attributeIndex++;}
+    this.save(user,d);return this.prompt(user,chat);
+  }
+  async preview(user,chat,d) {
+    this.t.flows.delete(user);
+    const shop=await this.shop(user,d.shopId,true),p=d.data;
+    const text=[shop.name,d.mode==='create'?'New product preview':'Product change preview',textValue(p.name),p.sellerSku,'Variation: '+(p.variation||''),'Category: '+(p.category?.name||''),'Brand: '+(p.brand?.name||''),p.price?'Price: '+(d.requestedPrice||p.price).currency+' '+(d.requestedPrice||p.price).value:null,d.mode==='price'?'Existing sale discount will be cleared.':null,p.stock!=null?'Stock: '+p.stock:null,d.status?'Status: '+d.status:null,p.description?'Description: '+textValue(p.description).slice(0,1300):null,(p.attributes||[]).map(a=>a.name+': '+a.value).join('\n').slice(0,1200),p.images?'Images: '+p.images.length:null,'Jumia processes submissions asynchronously. Content remains subject to QC.'].filter(Boolean).join('\n');
+    return this.t.reply(chat,text,[this.t.choice(user,'catalogSubmit',{draft:d.id,hash:fingerprint(d.data),status:d.status},'Confirm product submission'),home]);
+  }
+  async edit(user,chat,operation,value) {
+    const shop=await this.shop(user,value.shopId,true),api=this.t.getApi(shop),{product,variation}=await api.variation(value.sku);
+    if(variation.id!==value.id)throw Error('Product identity changed. Search again.');
+    const d={id:randomUUID(),shopId:shop.id,mode:operation==='catalogPrice'?'price':operation==='catalogStatus'?'status':'update',step:'review',data:{id:variation.id,sellerSku:variation.sellerSku},original:fingerprint({product,variation})};
+    if(operation==='catalogPrice') {
+      const offer=variation.businessClients?.find(b=>b.code===this.t.config.businessClient)?.price;
+      const currency=offer?.localCurrency||offer?.currency||product.price?.currency;
+      if(currency!==countryCurrency[this.t.config.country])throw Error('Jumia did not identify the expected local currency. Price update blocked.');
+      d.step='price';d.currency=currency;
+      const global=variation.globalPrice;
+      if(global?.currency && Number.isFinite(global.value))d.globalPrice={currency:global.currency,value:global.value,...(global.salePrice?{salePrice:global.salePrice}:{})};
+    } else if(operation==='catalogStatus') { if(!['ACTIVE','INACTIVE'].includes(value.status))throw Error('Invalid status.');d.status=value.status; }
+    else {
+      const data={id:variation.id,name:{value:textValue(product.name)},description:{value:textValue(product.description)},parentSku:product.parentSku||variation.parentSku,sellerSku:variation.sellerSku,brand:{code:Number(product.brand?.code),name:product.brand?.name},category:{code:Number(product.category?.code),name:product.category?.name},images:product.images?.map(i=>({url:i.originalUrl||i.url,primary:i.primary})),attributes:[...new Map([...(product.attributes||[]),...(variation.attributes||[])].map(a=>[a.name,{name:a.name,value:a.value,...(a.translations?{translations:a.translations}:{})}])).values()],variation:variation.variation};
+      if(!data.name.value||!data.description.value||!data.parentSku||!data.brand?.code||!data.category?.code||!Array.isArray(data.images)||!data.images.length)throw Error('Jumia did not return enough product content to edit safely.');
+      if(!['name','description','variation','attributes','brand'].includes(value.field))throw Error('This field is not editable here.');
+      d.data=data;d.step=value.field;
+      if(value.field==='brand')d.step='brandSearch';
+      if(value.field==='attributes') {
+        if(!product.attributeSetId)throw Error('Jumia did not return the category specification reference.');
+        const result=await api.request('/catalog/attribute-sets/'+product.attributeSetId);
+        if(!Array.isArray(result.attributes))throw Error('Category specifications could not be loaded.');
+        d.attributeSet=product.attributeSetId;d.attributes=result.attributes;d.attributeIndex=0;d.step='attribute';
+      }
+    }
+    this.save(user,d);return this.prompt(user,chat);
+  }
+  async submit(user,chat,value) {
+    if(this.busy.has(user))throw Error('A product submission is already processing.');
+    this.busy.add(user);
+    try {
+      const d=this.draft(user),shop=await this.shop(user,d.shopId,true),api=this.t.getApi(shop);
+      if(d.id!==value.draft||d.step!=='review'||fingerprint(d.data)!==value.hash||d.status!==value.status||d.attempted)throw Error('This confirmation expired or was already used.');
+      if(d.mode==='create') {
+        for await(const page of api.products({sellerSku:d.data.sellerSku})) if(page.some(p=>(p.variations||[]).some(v=>v.sellerSku===d.data.sellerSku)))throw Error('This SKU already exists. Search and edit the existing listing.');
+        const pendingKey='productPending:'+user+':'+shop.id+':'+d.data.sellerSku;
+        if(this.t.store.get(pendingKey))throw Error('A creation was already attempted for this SKU. Check Latest update or Jumia before retrying.');
+        const attrs=await api.request('/catalog/attribute-sets/'+d.attributeSet);
+        if(!Array.isArray(attrs.attributes))throw Error('Could not recheck category specifications.');
+        for(const a of attrs.attributes){const v=d.data.attributes.find(x=>x.name===a.name);if(a.mandatory&&!v)throw Error('Missing required specification: '+a.name);if(v)attributeValue(a,v.value);}
+      } else {
+        const current=await api.variation(d.data.sellerSku);
+        if(current.variation.id!==d.data.id||fingerprint(current)!==d.original)throw Error('The product changed since preview. Search again before editing.');
+        if(d.mode==='update' && d.attributeSet) {
+          const result=await api.request('/catalog/attribute-sets/'+d.attributeSet);
+          if(!Array.isArray(result.attributes))throw Error('Specifications could not be rechecked.');
+          for(const a of result.attributes) {const v=d.data.attributes.find(x=>x.name===a.name);if(a.mandatory&&!v)throw Error('Missing required specification: '+a.name);if(v)attributeValue(a,v.value);}
+        }
+        if(['price','status'].includes(d.mode)&&current.variation.businessClients?.find(b=>b.code===this.t.config.businessClient)?.qc?.status!=='APPROVED')throw Error('This listing is not QC approved for this market.');
+      }
+      await this.shop(user,d.shopId,true);
+      d.attempted=true;d.attemptedAt=Date.now();this.save(user,d);
+      if(d.mode==='create')this.t.store.set('productPending:'+user+':'+shop.id+':'+d.data.sellerSku,{at:Date.now(),draft:d.id});
+      let payload=d.data;
+      if(d.mode==='status')payload={id:d.data.id,sellerSku:d.data.sellerSku,businessClients:[{businessClientCode:this.t.config.businessClient,status:d.status}]};
+      const result=await api.request('/feeds/products/'+d.mode,{method:'POST',body:{shopId:shop.id,products:[payload]}});
+      if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(result.feedId||''))throw Error('No valid feed reference returned. Check the listing before retrying.');
+      this.t.store.transaction(()=>{
+        this.save(user,{...d,submitted:result.feedId});
+        this.t.store.set('toolFeed:'+result.feedId,{createdAt:Date.now(),user,shopId:shop.id,kind:'Product '+d.mode,variant:{id:payload.id,sku:payload.sellerSku},target:d.status||d.requestedPrice?.value||''});
+      });
+      this.t.record(user,shop.id,'Product '+d.mode+' submitted',payload.sellerSku);
+      return this.t.reply(chat,'Product submitted to Jumia. Processing is not yet complete. New products also require QC approval.',[[{text:'Check update',callback_data:'tools:feed:'+result.feedId}],home]);
+    } finally {this.busy.delete(user);}
+  }
+}
