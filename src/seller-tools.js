@@ -31,6 +31,7 @@ export class SellerTools {
   }
   choice(user, kind, value, label) { return row(label.slice(0, 60), kind + ':' + this.link(user, kind, value)); }
   record(user, shopId, action, detail = '') {
+    this.store.audit({ at: Date.now(), user, shopId, action, detail: String(detail).slice(0, 200) });
     const entries = this.store.get('serviceActivity') || [];
     this.store.set('serviceActivity', [{ at: Date.now(), user, shopId, action, detail: String(detail).slice(0, 200) }, ...entries].slice(0, 500));
   }

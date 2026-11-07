@@ -6,15 +6,15 @@ import { join } from 'node:path';
 import { allowedPath, gitBlobHash, github, stageRelease } from '../auto-update.mjs';
 
 test('updater excludes secrets, data, symlinks and path traversal', () => {
-  for (const p of ['.env','data/bot.db','src/../data/a.js','src//a.js','src/a.js/../../b.js','auto-update.mjs','node_modules/pkg.js']) assert.equal(allowedPath(p), false, p);
-  for (const p of ['src/main.js','src/nested/module.js','package.json','package-lock.json']) assert.equal(allowedPath(p), true, p);
+  for (const p of ['.env','data/bot.db','src/../data/a.js','src//a.js','src/a.js/../../b.js','node_modules/pkg.js']) assert.equal(allowedPath(p), false, p);
+  for (const p of ['src/main.js','src/nested/module.js','test/bot.test.js','auto-update.mjs','package.json','package-lock.json']) assert.equal(allowedPath(p), true, p);
 });
 
 test('release pins blob hashes, preserves local files and installs before publishing', async t => {
   const root = await mkdtemp(join(tmpdir(),'jumia-updater-')); t.after(()=>rm(root,{recursive:true,force:true}));
   await writeFile(join(root,'.env'),'private-do-not-touch');
   const sha='a'.repeat(40), treeSha='b'.repeat(40);
-  const files = { 'package.json':'{"type":"module"}', 'package-lock.json':'{}', 'src/main.js':'console.log("test")' };
+  const files = { 'package.json':'{"type":"module"}', 'package-lock.json':'{}', 'src/main.js':'console.log("test")', 'test/smoke.test.js':'import test from "node:test"; test("smoke",()=>{});' };
   const entries=Object.entries(files).map(([path, content])=>({path,type:'blob',mode:'100644',sha:gitBlobHash(Buffer.from(content)),size:content.length}));
   entries.push({path:'.env', type:'blob',mode:'100644',sha:'c'.repeat(40)});
   const calls=[];
@@ -30,6 +30,7 @@ test('release pins blob hashes, preserves local files and installs before publis
   assert.equal(await readFile(join(dest,'src/main.js'),'utf8'),files['src/main.js']);
   assert.equal(await readFile(join(dest,'.ready'),'utf8'),sha);
   assert.equal(calls[0][0],'npm');
+  assert.ok(calls.some(([,args])=>args.includes('--test')));
   await assert.rejects(readFile(join(dest,'.env')));
   assert.equal(await readFile(join(root,'.env'),'utf8'),'private-do-not-touch');
 });
@@ -45,4 +46,17 @@ test('corrupt GitHub blob never reaches installation', async t=>{
 test('GitHub credentials never go to arbitrary endpoints or redirect destinations',async()=>{
   await assert.rejects(github('https://evil.invalid','token',()=>{throw Error('should not call');}),/Invalid update endpoint/);
   await assert.rejects(github('/commits/main','token',async()=>new Response('',{status:401})),/HTTP 401/);
+});
+
+
+test('failing release verification never publishes a ready release', async t => {
+  const root=await mkdtemp(join(tmpdir(),'jumia-failed-tests-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const files={'package.json':'{"type":"module"}','package-lock.json':'{}','src/main.js':'','test/broken.test.js':'throw Error("broken")'};
+  const entries=Object.entries(files).map(([path,content])=>({path,type:'blob',mode:'100644',sha:gitBlobHash(Buffer.from(content)),size:content.length}));
+  const fetcher=async url=>{
+    if(url.includes('/git/trees/'))return Response.json({tree:entries});
+    const entry=entries.find(e=>url.endsWith(e.sha));return Response.json({encoding:'base64',content:Buffer.from(files[entry.path]).toString('base64')});
+  };
+  await assert.rejects(stageRelease(root,{sha:'a'.repeat(40),commit:{tree:{sha:'b'.repeat(40)}}},'token',fetcher,async(cmd,args)=>{if(args.includes('--test'))throw Error('verification failed');}),/verification failed/);
+  await assert.rejects(readFile(join(root,'.updates','a'.repeat(40),'.ready')));
 });

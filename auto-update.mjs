@@ -8,7 +8,7 @@ import { loadEnvFile } from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const REPO = 'cchughiefe-art/jumia-whatsapp-bot';
-export const allowedPath = p => /^(package(?:-lock)?\.json|src\/[A-Za-z0-9_/-]+\.js)$/.test(p) && !p.split('/').some(x => !x || x === '..' || x === '.');
+export const allowedPath = p => /^(package(?:-lock)?\.json|auto-update\.mjs|(?:src|test)\/[A-Za-z0-9_./-]+\.js)$/.test(p) && !p.split('/').some(x => !x || x === '..' || x === '.');
 export const gitBlobHash = bytes => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 export async function github(path, token, fetcher = fetch) {
   if (!/^\/(commits\/main|git\/trees\/[a-f0-9]{40}\?recursive=1|git\/blobs\/[a-f0-9]{40})$/.test(path)) throw Error('Invalid update endpoint');
@@ -40,6 +40,8 @@ export async function stageRelease(root, commit, token, fetcher = fetch, run = r
     if (pkg.type !== 'module') throw Error('Unsupported package format');
     await run('npm', ['ci','--omit=dev','--no-audit','--no-fund'], temp);
     for (const entry of entries.filter(x => x.path.endsWith('.js'))) await run(process.execPath, ['--check', entry.path], temp);
+    if (!entries.some(entry => entry.path.startsWith('test/'))) throw Error('Release has no verification suite');
+    await run(process.execPath, ['--test'], temp);
     await writeFile(join(temp, '.ready'), commit.sha);
     await rm(target, { recursive: true, force: true }); await rename(temp, target);
     return target;
@@ -47,7 +49,7 @@ export async function stageRelease(root, commit, token, fetcher = fetch, run = r
 }
 function runCommand(command, args, cwd) {
   return new Promise((accept, reject) => {
-    const { GITHUB_UPDATE_TOKEN: hidden, ...env } = process.env;
+    const env = Object.fromEntries(['PATH','HOME','TMPDIR','TEMP','SystemRoot'].filter(key => process.env[key]).map(key => [key, process.env[key]]));
     const p = spawn(command, args, { cwd, env, stdio: 'inherit', shell: false });
     const timeout = setTimeout(() => { p.kill('SIGKILL'); reject(Error('Update installation timed out')); }, 180000);
     p.once('error', e => { clearTimeout(timeout); reject(e); });
@@ -120,3 +122,4 @@ export async function main() {
   }, seconds * 1000);
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
+

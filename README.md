@@ -89,3 +89,8 @@ The supervisor checks `main` on startup and every five minutes. It pins the comm
 The root `.env` and absolute data directory stay in place, so WhatsApp pairing, rotated Jumia tokens and queued orders survive updates. The GitHub token is not passed to the bot or dependency installer. GitHub errors do not expose token values. The supervisor itself stays fixed; replace `auto-update.mjs` manually when its code changes. Release directories accumulate under `.updates`; preserve the current release and state if cleaning old releases manually. Run only one server process. To disable updates, stop it and change startup back to `start.mjs` (this runs the root code, which may be older than the latest managed release).
 
 Create/renew the token using [GitHub's official fine-grained token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens). Store it directly in the server `.env`, not in chat or the repository. Token expiration prevents future downloads but does not stop the installed bot. Anyone able to push to `main` can deploy code to this server, so protect repository write access.
+
+
+## SaaS operational hardening
+
+See [production operations and acceptance](docs/OPERATIONS.md) for durable shop alerts, per-seller quotas, encrypted audit events, daily verified backups, private diagnostics, recovery commands and deployment instructions. This remains a single-worker deployment; enterprise high-availability and live acceptance checks are documented explicitly. Install the updated root supervisor once to enable release test gating.

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export class ApiError extends Error {
@@ -23,7 +24,7 @@ export class Jumia {
       const form = new URLSearchParams({ client_id: this.c.clientId, grant_type: 'refresh_token', refresh_token: saved?.refresh_token || this.c.refreshToken });
       if (!form.get('refresh_token')) throw new Error('JUMIA_REFRESH_TOKEN is required for initial authorization');
       if (this.c.clientSecret) form.set('client_secret', this.c.clientSecret);
-      const response = await this.limited(() => this.fetch('https://vendor-api.jumia.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(20000), redirect: 'error' }));
+      const response = await this.limited(() => this.fetch('https://vendor-api.jumia.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form, signal: this.c.signal ? AbortSignal.any([this.c.signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000), redirect: 'error' }));
       if (!response.ok) throw new ApiError(response.status);
       const data = await response.json();
       if (!data.access_token || !data.refresh_token || !(Number(data.expires_in) > 0)) throw new Error('Unexpected OAuth response; no token persisted');
@@ -33,7 +34,22 @@ export class Jumia {
     })();
     try { return await this.refreshing; } finally { this.refreshing = null; }
   }
-  async request(path, { method = 'GET', query = {}, body } = {}) {
+  async request(path, options = {}) {
+    if ((options.method || 'GET') === 'GET') return this.performRequest(path, options);
+    const operation = randomUUID();
+    const event = { at: Date.now(), operation, shopId: this.c.shopId || null, path, method: options.method };
+    this.store.audit?.({ ...event, outcome: 'attempted' });
+    try {
+      const result = await this.performRequest(path, options);
+      this.store.audit?.({ ...event, at: Date.now(), outcome: 'accepted' });
+      return result;
+    } catch (error) {
+      // A timeout is an unknown outcome; it is never retried automatically for writes.
+      this.store.audit?.({ ...event, at: Date.now(), outcome: 'unconfirmed', status: Number.isInteger(error.status) ? error.status : null });
+      throw error;
+    }
+  }
+  async performRequest(path, { method = 'GET', query = {}, body } = {}) {
     if (!/^\/(orders(?:\/items|\/pack|\/shipment-providers|\/ready-to-ship|\/print-labels)?|v2\/orders\/pack|shops|catalog\/(?:products|stock|brands|categories|attribute-sets\/[a-fA-F0-9-]{36})|feeds\/(?:[a-zA-Z0-9-]+|products\/(?:stock|price|status|create|update)))$/.test(path)) throw new Error('Endpoint not allowlisted');
     const url = new URL(path, 'https://vendor-api.jumia.com');
     for (const [k, v] of Object.entries(query)) for (const value of Array.isArray(v) ? v : [v]) if (value !== undefined && value !== '') url.searchParams.append(k, value);
@@ -42,7 +58,7 @@ export class Jumia {
     for (let attempt = 0; attempt < 4; attempt++) {
       let r;
       try {
-        r = await this.limited(() => this.fetch(url, { method, headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(packing ? 60000 : 20000), redirect: 'error' }));
+        r = await this.limited(() => this.fetch(url, { method, headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: this.c.signal ? AbortSignal.any([this.c.signal, AbortSignal.timeout(packing ? 60000 : 20000)]) : AbortSignal.timeout(packing ? 60000 : 20000), redirect: 'error' }));
       } catch (error) {
         if (method !== 'GET' || attempt >= 2 || !['TypeError', 'TimeoutError'].includes(error.name)) throw error;
         await sleep(500 * 2 ** attempt);

@@ -3,6 +3,17 @@ services:
     build: .
     restart: unless-stopped
     init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/livez').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
     env_file: .env
     volumes:
       - bot-data:/app/data
@@ -13,3 +24,4 @@ services:
         max-file: "2"
 volumes:
   bot-data:
+

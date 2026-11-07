@@ -25,6 +25,9 @@ try {
     const checks = recovered.db.prepare('PRAGMA integrity_check').all();
     if (checks.length !== 1 || checks[0].integrity_check !== 'ok') throw new Error('SQLite integrity check failed');
     for (const { k } of recovered.db.prepare('SELECT k FROM kv').iterate()) recovered.get(k);
+    for (const row of recovered.db.prepare('SELECT payload FROM notifications').iterate()) JSON.parse(recovered.unseal(row.payload));
+    for (const row of recovered.db.prepare('SELECT id,text FROM outbox').iterate()) recovered.decodeNotice(row);
+    if (!recovered.verifyAudit()) throw new Error('Audit integrity check failed');
     if (mode === 'restore') recovered.db.exec('DELETE FROM lease; DELETE FROM actions;');
   } finally { recovered.close(); }
   console.log(mode === 'backup' ? 'Verified backup: ' + database : 'Verified restore directory: ' + destination);
@@ -32,3 +35,4 @@ try {
   await rm(destination, { recursive: true, force: true });
   throw error;
 }
+

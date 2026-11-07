@@ -1,3 +1,4 @@
+import { Operations, failureCode, authorizeOperations, verifiedBackup } from '../src/operations.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
@@ -59,7 +60,7 @@ function harness(t, realLimiter = false) {
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
   }
   context = vm.createContext({
-    Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
+    Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
     resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
     fetch: fetcher, delay: async () => {}, WhatsApp: WA,
     console: { error: (...args) => logs.push(args), log: () => {} },
@@ -69,7 +70,7 @@ function harness(t, realLimiter = false) {
   });
   vm.runInContext(source + `\nglobalThis.audit = {
     store, api, wa, c, stop: telegramStop, pollTelegram, configureAccountAlerts,
-    configureSellerAlerts, scanSellerAlerts, deliverOrderPhotos, deliverOrderNotices,
+    configureSellerAlerts, scanSellerAlerts, deliverSellerNotifications, deliverOrderPhotos, deliverOrderNotices,
     sellerDashboard, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment,
     fulfillmentSessions, sendWhatsAppNotice, itemMoney, sellerTools
   };`, context);
@@ -520,4 +521,44 @@ test('seller WhatsApp alert button routes to alert settings', async t => {
   const h = harness(t); h.connect(shopA, 'Shop A');
   await h.dispatch([{action:'seller:alerts:'+shopA}]);
   assert.doesNotMatch(textReplies(h),/Unknown shop action/);assert.match(textReplies(h),/WhatsApp/);
+});
+
+test('shop order discovery persists alerts while WhatsApp is offline and delivers after recovery', async t => {
+  const h=harness(t);h.connect(shopA,'Shop A');
+  const enabled=Date.now()-60000, jid='2348111111111@s.whatsapp.net';
+  h.app.store.set('sellerAlertShops',[shopA]);
+  h.app.store.set('sellerAlert:'+shopA,{jid,cursor:enabled});
+  h.setHandler(url=>url.pathname==='/orders'
+    ? Response.json({orders:[{id:orderId,shopId:shopA,number:'123',createdAt:new Date(enabled+1000).toISOString()}]})
+    : Response.json({orderId,items:[item()]}));
+  h.app.wa.online=false;
+  await h.app.scanSellerAlerts();
+  assert.equal(h.sent.length,0);
+  assert.equal(h.app.store.notificationStats().pending,1);
+  assert.ok(h.app.store.get('sellerAlert:'+shopA).cursor>enabled);
+  h.app.wa.online=true;await h.app.deliverSellerNotifications();
+  assert.equal(h.sent.length,1);assert.equal(h.sent[0].jid,jid);
+  await h.app.scanSellerAlerts();assert.equal(h.sent.length,1);
+});
+
+test('queued alerts are cancelled when a shop changes owner or destination before delivery', async t => {
+  const h=harness(t);h.connect(shopA,'Shop A');
+  const jid='2348111111111@s.whatsapp.net';
+  h.app.store.set('sellerAlert:'+shopA,{jid,cursor:Date.now()});
+  h.app.store.queueNotification('owner-change',shopA,{owner:other,jid,text:'private order'});
+  h.app.store.queueNotification('recipient-change',shopA,{owner:user,jid:'wrong@s.whatsapp.net',text:'private order'});
+  await h.app.deliverSellerNotifications();
+  assert.equal(h.sent.length,0);assert.equal(h.app.store.notificationStats().cancelled,2);
+});
+
+test('failed shop delivery stays durable without blocking a different shop', async t => {
+  const h=harness(t);h.connect(shopA,'Shop A');h.connect(shopB,'Shop B',other);
+  for (const [id,who,jid] of [[shopA,user,'one@s.whatsapp.net'],[shopB,other,'two@s.whatsapp.net']]) {
+    h.app.store.set('sellerAlert:'+id,{jid,cursor:Date.now()});
+    h.app.store.queueNotification(id,id,{owner:who,jid,text:id});
+  }
+  h.app.wa.send=async(text,jid)=>{if(jid.startsWith('one'))throw Error('offline');h.sent.push({text,jid});};
+  await h.app.deliverSellerNotifications();
+  assert.equal(h.sent.length,1);assert.equal(h.sent[0].jid,'two@s.whatsapp.net');
+  assert.equal(h.app.store.notificationStats().pending,1);assert.equal(h.app.store.notificationStats().sent,1);
 });
