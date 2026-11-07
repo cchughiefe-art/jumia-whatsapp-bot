@@ -10,7 +10,9 @@ export function createOnboarding(store, existingShop, reservedShops = async () =
   function begin(user) {
     for (const [id, session] of sessions) if (session.expires <= Date.now()) sessions.delete(id);
     if (sessions.size >= 100 && !sessions.has(user)) throw new Error('Onboarding is busy');
-    sessions.set(user, { expires: Date.now() + ttl, used: false });
+    const session = { expires: Date.now() + ttl, used: false };
+    sessions.set(user, session);
+    setTimeout(() => { if (sessions.get(user) === session) sessions.delete(user); }, ttl).unref();
   }
 
   async function submit(user, clientId, refreshToken, deleteMessage) {
@@ -53,13 +55,15 @@ export function createOnboarding(store, existingShop, reservedShops = async () =
       const saved = store.get(shopKey);
       if (pending.reserved?.has(shop.id.toLowerCase()) || shop.id.toLowerCase() === existingShop?.toLowerCase() || (saved && saved.owner !== user)) return 'That shop already has an owner on this bot.';
       const credentialKey = 'sellerCredential:' + user + ':' + digest(pending.clientId);
-      store.set(credentialKey, { clientId: pending.clientId, oauth: pending.oauth });
+      if (!pending.credentialSaved) store.set(credentialKey, { clientId: pending.clientId, oauth: pending.oauth });
       store.set(shopKey, { ...saved, ...shop, owner: user, credentialKey });
       const memberships = store.get('sellerMembership:' + user) || [];
       store.set('sellerMembership:' + user, [...new Set([...memberships, shopKey])]);
-      sessions.delete(user);
-      return 'Connection saved for ' + shop.name + '. Send /shops to open it.';
+      pending.credentialSaved = true;
+      return 'Connection saved for ' + shop.name + '. Send /shops to open it.' +
+        (pending.shops.length > 1 ? '\nTo connect another listed shop, use /myshops ' + code + ' NUMBER before setup expires.' : '');
     });
   }
   return { begin, submit, choose };
 }
+

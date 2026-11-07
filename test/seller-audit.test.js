@@ -1,0 +1,491 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { spawnSync } from 'node:child_process';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { randomUUID, randomInt, randomBytes, createHash } from 'node:crypto';
+import { Store } from '../src/store.js';
+import { Jumia, apiDate } from '../src/jumia.js';
+import { Commands } from '../src/commands.js';
+import { Monitor } from '../src/monitor.js';
+import { createOnboarding } from '../src/onboarding.js';
+
+const shopA = '11111111-1111-1111-1111-111111111111';
+const shopB = '22222222-2222-2222-2222-222222222222';
+const shopC = '33333333-3333-3333-3333-333333333333';
+const itemId = '44444444-4444-4444-4444-444444444444';
+const orderId = '55555555-5555-5555-5555-555555555555';
+const feedId = '66666666-6666-6666-6666-666666666666';
+const providerId = '77777777-7777-7777-7777-777777777777';
+const user = '200';
+const other = '300';
+const owner = '100';
+const source = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8')
+  .replace(/^import .*;\n/gm, '').split('const heartbeat =')[0];
+
+function harness(t, realLimiter = false) {
+  const dir = mkdtempSync(join(tmpdir(), 'jumia-audit-'));
+  const sent = [], replies = [], calls = [], logs = [];
+  let handler = async () => Response.json({});
+  let context;
+  let failTelegram = false;
+  const fetcher = async (url, options = {}) => {
+    const value = String(url);
+    if (value.startsWith('https://api.telegram.org/')) {
+      const method = value.split('/').at(-1);
+      if (failTelegram && method === 'sendMessage') throw new TypeError('network failure');
+      const body = options.body instanceof FormData ? options.body : JSON.parse(options.body);
+      replies.push({ method, body });
+      if (method === 'getUpdates') {
+        context.audit.stop.abort();
+        return Response.json({ ok: true, result: [] });
+      }
+      return Response.json({ ok: true, result: true });
+    }
+    calls.push({ url: new URL(url), options });
+    return handler(new URL(url), options);
+  };
+  class Client extends Jumia {
+    constructor(config, store) { super(config, store, fetcher); }
+    limited(fn) { return realLimiter ? Jumia.prototype.limited.call(this, fn) : fn(); }
+  }
+  class WA {
+    online = true;
+    async send(text, jid = '2348000000000@s.whatsapp.net') { sent.push({ text, jid }); }
+    async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
+  }
+  context = vm.createContext({
+    Store, Jumia: Client, Commands, Monitor, createOnboarding, randomUUID, randomInt, createHash,
+    resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
+    fetch: fetcher, delay: async () => {}, WhatsApp: WA,
+    console: { error: (...args) => logs.push(args), log: () => {} },
+    process: { env: { OWNER_PHONE: '2348000000000', DATA_DIR: dir,
+      DATA_KEY: randomBytes(32).toString('base64'), JUMIA_CLIENT_ID: 'owner-client',
+      JUMIA_REFRESH_TOKEN: 'initial', TELEGRAM_BOT_TOKEN: 'test', TELEGRAM_OWNER_ID: owner } }
+  });
+  vm.runInContext(source + `\nglobalThis.audit = {
+    store, api, wa, c, stop: telegramStop, pollTelegram, configureAccountAlerts,
+    configureSellerAlerts, scanSellerAlerts, deliverOrderPhotos, deliverOrderNotices,
+    sellerDashboard, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment,
+    fulfillmentSessions, sendWhatsAppNotice, itemMoney
+  };`, context);
+  const app = context.audit;
+  app.store.set('oauth', { access_token: 'owner-access', refresh_token: 'owner-refresh', expiresAt: Date.now() + 3600000 });
+  t.after(() => { app.store.close(); rmSync(dir, { recursive: true, force: true }); });
+  function connect(id, name, who = user) {
+    const key = 'sellerShop:' + id;
+    app.store.set('sellerCredential:' + who, { clientId: 'client-' + who,
+      oauth: { access_token: 'access-' + who, refresh_token: 'refresh-' + who, expiresAt: Date.now() + 3600000 } });
+    app.store.set(key, { id, name, owner: who, credentialKey: 'sellerCredential:' + who });
+    app.store.set('sellerMembership:' + who, [...(app.store.get('sellerMembership:' + who) || []), key]);
+  }
+  async function dispatch(messages) {
+    let update = 1;
+    const updates = messages.map(entry => {
+      const id = entry.user || user;
+      const message = { from: { id }, chat: { id, type: 'private' }, text: entry.text, message_id: update };
+      return { update_id: update++, ...(entry.action
+        ? { callback_query: { from: { id }, id: String(update), data: entry.action, message } }
+        : { message }) };
+    });
+    const actual = context.fetch;
+    let delivered = false;
+    context.fetch = async (url, options) => {
+      if (String(url).endsWith('/getUpdates') && !delivered) {
+        delivered = true;
+        return Response.json({ ok: true, result: updates });
+      }
+      return actual(url, options);
+    };
+    await app.pollTelegram();
+  }
+  return { app, connect, sent, replies, calls, logs, dispatch, dir, failTelegram: () => { failTelegram = true; }, setHandler: fn => { handler = fn; } };
+}
+
+function item(shop = shopA, extra = {}) {
+  return { id: itemId, shopId: shop, status: 'PENDING', shipmentType: 'Dropshipping',
+    product: { name: 'Glass', sellerSku: 'GLASS', variation: 'Blue' },
+    paidPriceLocal: 6050, country: { currencyCode: 'NGN' }, ...extra };
+}
+
+function textReplies(h) { return h.replies.filter(entry => entry.method === 'sendMessage').map(entry => entry.body.text).join('\n'); }
+
+// The VM loads the actual main.js handlers and uses the actual encrypted SQLite Store.
+// Only Telegram, WhatsApp, Jumia network calls and the service startup are replaced.
+test('seller Dashboard and /menu route to seller shops without exposing legacy owner controls', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  await h.dispatch([{ action: 'home:menu' }, { text: '/menu' }]);
+  assert.equal(h.replies.filter(entry => entry.method === 'sendMessage').length, 2);
+  assert.match(textReplies(h), /Shop A/);
+  assert.doesNotMatch(textReplies(h), /Jumia Seller Dashboard/);
+});
+
+test('staff accepts real Telegram IDs; viewer cannot write stock or pack; revocation takes effect', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  await h.app.sellerDashboard(user, user, 'seller:staff:' + shopA, [other, 'viewer']);
+  assert.equal(h.app.store.get('sellerShop:' + shopA).staff[other], 'viewer');
+  await h.app.sellerDashboard(other, other, 'seller:stageStock:' + shopA, ['GLASS', '9']);
+  assert.match(textReplies(h), /Only the shop owner/);
+  assert.equal(h.calls.length, 0);
+  await h.app.sellerDashboard(user, user, 'seller:staff:' + shopA, [other, 'off']);
+  await h.app.sellerDashboard(other, other, 'seller:orders:' + shopA);
+  assert.match(textReplies(h), /not available to your account/);
+  assert.equal(h.calls.length, 0);
+});
+
+test('seller stock flow submits once, reads actual current stock and rejects another seller', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A'); h.connect(shopB, 'Shop B', other);
+  h.setHandler((url, options) => {
+    assert.equal(options.headers.Authorization, 'Bearer access-' + user);
+    if (url.pathname === '/catalog/products') return Response.json({ products: [{ name: 'Glass', variations: [{
+      id: itemId, sellerSku: 'GLASS', businessClients: [{ code: 'jumia-ng', qc: { status: 'APPROVED' } }]
+    }] }] });
+    if (url.pathname === '/catalog/stock') return Response.json({ products: [{ id: itemId, sellerSku: 'GLASS', globalStock: 3 }] });
+    if (url.pathname === '/feeds/products/stock') {
+      assert.deepEqual(JSON.parse(options.body), { products: [{ id: itemId, sellerSku: 'GLASS', stock: 10 }] });
+      return Response.json({ feedId });
+    }
+    throw Error('Unexpected endpoint');
+  });
+  await h.app.sellerDashboard(user, user, 'seller:stageStock:' + shopA, ['GLASS', '10']);
+  assert.match(textReplies(h), /Global stock: 3 → 10/);
+  const draft = h.app.sellerStockDrafts.get(user);
+  await h.app.sellerDashboard(other, other, 'seller:confirmStock:' + draft.token);
+  await h.app.sellerDashboard(user, user, 'seller:confirmStock:' + draft.token);
+  await h.app.sellerDashboard(user, user, 'seller:confirmStock:' + draft.token);
+  assert.equal(h.calls.filter(c => c.url.pathname === '/feeds/products/stock').length, 1);
+  assert.equal(h.app.store.get('sellerFeed:' + feedId).user, user);
+});
+
+test('WhatsApp verification links all owned shops, includes future shops and preserves isolation', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A'); h.connect(shopB, 'Shop B'); h.connect(shopC, 'Other seller', other);
+  await h.app.configureAccountAlerts(user, user, 'alertSet', '2348111111111');
+  const code = h.sent[0].text.match(/\b\d{6}\b/)[0];
+  await h.app.configureAccountAlerts(user, user, 'alertVerify', '000000');
+  assert.equal(h.app.store.get('sellerAlert:' + shopA), undefined);
+  await h.app.configureAccountAlerts(user, user, 'alertVerify', code);
+  const enabledAt = h.app.store.get('sellerAlert:' + shopA).cursor;
+  assert.equal(h.app.store.get('sellerAlert:' + shopB).jid, '2348111111111@s.whatsapp.net');
+  assert.equal(h.app.store.get('sellerAlert:' + shopC), undefined);
+  const future = '88888888-8888-8888-8888-888888888888'; h.connect(future, 'Future shop');
+  h.app.wa.online = false;
+  await h.app.scanSellerAlerts();
+  assert.equal(h.app.store.get('sellerAlert:' + future).cursor, enabledAt);
+  await h.app.configureAccountAlerts(user, user, 'alertSet', 'off');
+  assert.equal(h.app.store.get('sellerAlert:' + shopA), undefined);
+  assert.deepEqual(h.app.store.get('sellerAlertShops'), []);
+});
+
+test('five incorrect codes lock verification; an expired code cannot link a destination', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  await h.app.configureAccountAlerts(user, user, 'alertSet', '2348111111111');
+  const code = h.sent[0].text.match(/\b\d{6}\b/)[0];
+  for (let i = 0; i < 5; i++) await h.app.configureAccountAlerts(user, user, 'alertVerify', '000000');
+  await h.app.configureAccountAlerts(user, user, 'alertVerify', code);
+  assert.equal(h.app.store.get('sellerAlert:' + shopA), undefined);
+  const setting = h.app.store.get('sellerAlert:account:' + user);
+  setting.challenge.attempts = 0; setting.challenge.expires = Date.now() - 1;
+  h.app.store.set('sellerAlert:account:' + user, setting);
+  await h.app.configureAccountAlerts(user, user, 'alertVerify', code);
+  assert.equal(h.app.store.get('sellerAlert:' + shopA), undefined);
+});
+
+test('one failed order does not block newer shop alerts, and cursor waits until recovery', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  const second = '99999999-9999-9999-9999-999999999999';
+  const enabledAt = Date.now() - 60000;
+  h.app.store.set('sellerAlertShops', [shopA]);
+  h.app.store.set('sellerAlert:' + shopA, { jid: '2348111111111@s.whatsapp.net', cursor: enabledAt });
+  let broken = true;
+  h.setHandler(url => {
+    if (url.pathname === '/orders') return Response.json({ orders: [orderId, second].map(id => ({
+      id, shopId: shopA, number: id === orderId ? '111' : '222', createdAt: new Date(enabledAt + 1000).toISOString()
+    })) });
+    const id = url.searchParams.get('orderId');
+    if (id === orderId && broken) return Response.json({ message: 'temporarily unavailable' }, { status: 400 });
+    return Response.json({ orderId: id, items: [item()] });
+  });
+  await h.app.scanSellerAlerts();
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0].text, /Shop A\nOrder 222/);
+  assert.match(h.sent[0].text, /NGN 6050/);
+  assert.equal(h.sent[0].jid, '2348111111111@s.whatsapp.net');
+  assert.equal(h.app.store.get('sellerAlert:' + shopA).cursor, enabledAt);
+  broken = false;
+  await h.app.scanSellerAlerts();
+  assert.equal(h.sent.length, 2);
+  assert.match(h.sent[1].text, /Order 111/);
+  assert.ok(h.app.store.get('sellerAlert:' + shopA).cursor > enabledAt);
+});
+
+test('queued photos never go to an old recipient after a number is changed', async t => {
+  const h = harness(t);
+  h.app.store.set('sellerAlert:' + shopA, { jid: 'new@s.whatsapp.net' });
+  h.app.store.set('whatsappPhotoQueue', [{ photo: 'image', caption: 'Shop A', shopId: shopA, jid: 'old@s.whatsapp.net', attempts: 0 }]);
+  await h.app.deliverOrderPhotos();
+  assert.equal(h.sent.length, 0);
+  assert.deepEqual(h.app.store.get('whatsappPhotoQueue'), []);
+});
+
+test('legacy owner alerts use the verified account number, label shops and retain a zero price', async t => {
+  const h = harness(t);
+  h.app.store.set('sellerAlert:account:' + owner, { jid: '2348111111111@s.whatsapp.net' });
+  h.setHandler(url => url.pathname === '/shops'
+    ? Response.json({ shops: [{ id: shopA, name: 'Owner shop' }] })
+    : Response.json({ orderId, items: [item(shopA, { paidPriceLocal: 0 })] }));
+  await h.app.sendWhatsAppNotice('New order\nOrder ID: ' + orderId);
+  assert.equal(h.sent[0].jid, '2348111111111@s.whatsapp.net');
+  assert.match(h.sent[0].text, /Shop: Owner shop/);
+  assert.match(h.sent[0].text, /NGN 0/);
+  h.app.store.set('legacyAlertsDisabled', true);
+  await h.app.sendWhatsAppNotice('New order\nOrder ID: ' + orderId);
+  assert.equal(h.sent.length, 1);
+});
+
+test('packing has one submission, uses the standard contract, and rejects replayed buttons', async t => {
+  const h = harness(t); const selections = h.app.fulfillmentSessions;
+  const state = { id: randomUUID(), chat: user, order: orderId, expires: Date.now() + 60000,
+    step: 'confirmPack', ids: [itemId], provider: { id: providerId, trackingRequired: false } };
+  selections.set(user, state);
+  const writes = [];
+  const client = { items: async () => ({ items: [item()] }), request: async (path, options) => {
+    writes.push({ path, ...options });
+    return { success: { packages: [{ orderItems: [itemId], trackingNumber: 'TRACK' }] } };
+  } };
+  const scope = { api: client, refresh: async () => {} };
+  await h.app.handleFulfillment(user, 'submitPack:' + state.id, undefined, scope);
+  await h.app.handleFulfillment(user, 'submitPack:' + state.id, undefined, scope);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].body.orderItems.map(i => ({ ...i })), [{ id: itemId, shipmentProviderId: providerId }]);
+  assert.equal(writes[0].path, '/orders/pack');
+});
+
+test('packing with a caller code uses V2; an ambiguous timeout checks status without replay', async t => {
+  const h = harness(t); let writes = 0, reads = 0, refreshes = 0;
+  const state = { id: randomUUID(), chat: user, order: orderId, expires: Date.now() + 60000,
+    step: 'confirmPack', ids: [itemId], tracking: 'PROVIDER-CODE', provider: { id: providerId, trackingRequired: true } };
+  h.app.fulfillmentSessions.set(user, state);
+  const client = { items: async () => { reads++; return { items: [item()] }; }, request: async (path, options) => {
+    writes++; assert.equal(path, '/v2/orders/pack');
+    assert.equal(options.body.packages[0].trackingCode, 'PROVIDER-CODE');
+    throw new DOMException('timed out', 'TimeoutError');
+  } };
+  await h.app.handleFulfillment(user, 'submitPack:' + state.id, undefined, {
+    api: client, refresh: async () => { refreshes++; }
+  });
+  assert.equal(writes, 1); assert.equal(reads, 3); assert.equal(refreshes, 1);
+});
+
+test('PDF labels are validated and sent as documents for the selected package', async t => {
+  const h = harness(t); const state = { id: randomUUID(), chat: user, order: orderId,
+    step: 'label', expires: Date.now() + 60000, groups: [['TRACK', [itemId]]] };
+  h.app.fulfillmentSessions.set(user, state);
+  const client = { request: async () => ({ success: { labels: [{ trackingNumber: 'TRACK', label: Buffer.from('%PDF-test').toString('base64') }] } }) };
+  await h.app.handleFulfillment(user, 'package:' + state.id + ':0', undefined, { api: client });
+  const document = h.replies.find(entry => entry.method === 'sendDocument');
+  assert.equal(document.body.get('chat_id'), user);
+  assert.equal(document.body.get('document').name, 'TRACK-shipping-label.pdf');
+});
+
+test('onboarding deletes credential messages before verification and connects multiple shops with one rotated token', async t => {
+  const h = harness(t); let requests = 0, deleted = false;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(deleted, true); requests++;
+    if (String(url).endsWith('/token')) return Response.json({ access_token: 'new-access', refresh_token: 'rotated-once', expires_in: 3600 });
+    return Response.json({ shops: [{ id: shopA, name: 'Shop A' }, { id: shopB, name: 'Shop B' }, { id: shopC, name: 'Reserved' }] });
+  });
+  const onboarding = createOnboarding(h.app.store, shopC, async () => new Set([shopC]));
+  onboarding.begin(user);
+  await assert.rejects(onboarding.submit(user, 'client', 'secret', async () => false), /delete credential/);
+  assert.equal(requests, 0);
+  const result = await onboarding.submit(user, 'client', 'secret', async () => { deleted = true; return true; });
+  const code = result.match(/myshops ([a-f0-9]{16})/)[1];
+  assert.match(onboarding.choose(other, code, 1), /invalid/);
+  assert.match(onboarding.choose(user, code, 3), /already has an owner/);
+  assert.match(onboarding.choose(user, code, 1), /Connection saved/);
+  const connectionKey = h.app.store.get('sellerShop:' + shopA).credentialKey;
+  const connection = h.app.store.get(connectionKey);
+  connection.oauth.refresh_token = 'newer-rotation';
+  h.app.store.set(connectionKey, connection);
+  assert.match(onboarding.choose(user, code, 2), /Connection saved/);
+  assert.equal(h.app.store.get(connectionKey).oauth.refresh_token, 'newer-rotation');
+  assert.deepEqual(h.app.store.get('sellerMembership:' + user), ['sellerShop:' + shopA, 'sellerShop:' + shopB]);
+  assert.equal(h.app.store.get('sellerMembership:' + other), undefined);
+});
+
+test('onboarding rejects duplicate ownership and expired confirmations', async t => {
+  const h = harness(t); h.connect(shopA, 'Already owned', other);
+  t.mock.method(globalThis, 'fetch', async url => String(url).endsWith('/token')
+    ? Response.json({ access_token: 'access', refresh_token: 'rotated', expires_in: 3600 })
+    : Response.json({ shops: [{ id: shopA, name: 'Shop A' }, { id: shopB, name: 'Shop B' }] }));
+  const onboarding = createOnboarding(h.app.store, undefined, async () => new Set());
+  onboarding.begin(user);
+  const result = await onboarding.submit(user, 'client', 'secret', async () => true);
+  const code = result.match(/myshops ([a-f0-9]{16})/)[1];
+  assert.match(onboarding.choose(user, code, 1), /already has an owner/);
+  const now = Date.now(); t.mock.method(Date, 'now', () => now + 600001);
+  assert.match(onboarding.choose(user, code, 2), /expired/);
+  assert.equal(h.app.store.get('sellerShop:' + shopB), undefined);
+});
+
+test('a viewer cannot invoke a forged fulfillment callback', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  await h.app.sellerDashboard(user, user, 'seller:staff:' + shopA, [other, 'viewer']);
+  const token = randomUUID();
+  h.app.sellerOrderLinks.set(token, { user: other, shopId: shopA, orderId, expires: Date.now() + 60000, nextAction: 'pack:' + orderId });
+  await h.app.sellerDashboard(other, other, 'seller:fulfill:' + token);
+  assert.match(textReplies(h), /view-only/);
+  assert.equal(h.calls.length, 0);
+});
+
+test('a failed Telegram verification reply still leaves all shop destinations consistent', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A'); h.connect(shopB, 'Shop B');
+  await h.app.configureAccountAlerts(user, user, 'alertSet', '2348111111111');
+  const code = h.sent[0].text.match(/\b\d{6}\b/)[0];
+  // The verification state must commit even if the reply cannot be delivered.
+  // The account helper runs its synchronization in finally.
+  const setting = h.app.store.get('sellerAlert:account:' + user);
+  h.failTelegram();
+  await assert.rejects(h.app.configureAccountAlerts(user, user, 'alertVerify', code));
+  assert.equal(h.app.store.get('sellerAlert:' + shopA).jid, setting.challenge.jid);
+  assert.equal(h.app.store.get('sellerAlert:' + shopB).jid, setting.challenge.jid);
+});
+
+test('failed legacy notices retry independently and persist across database handles', async t => {
+  const h = harness(t);
+  const second = '99999999-9999-9999-9999-999999999999';
+  h.app.store.enqueue('Order ID: ' + orderId);
+  h.app.store.enqueue('Order ID: ' + second);
+  h.setHandler(url => {
+    if (url.pathname === '/shops') return Response.json({ shops: [] });
+    const id = url.searchParams.get('orderId');
+    return Response.json({ orderId: id, items: id === orderId ? [] : [item()] });
+  });
+  await h.app.deliverOrderNotices();
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.app.store.db.prepare('SELECT COUNT(*) n FROM outbox').get().n, 1);
+  assert.equal(h.app.store.db.prepare('SELECT attempts FROM whatsapp_order_retry').get().attempts, 1);
+  const reopened = new Store(h.dir, h.app.store.key.toString('base64'));
+  try {
+    assert.equal(reopened.db.prepare('SELECT attempts FROM whatsapp_order_retry').get().attempts, 1);
+    assert.equal(reopened.db.prepare('SELECT COUNT(*) n FROM outbox').get().n, 1);
+  } finally { reopened.close(); }
+  await h.app.deliverOrderNotices();
+  assert.equal(h.sent.length, 1);
+});
+
+test('shops sharing credentials share request pacing and a single token refresh', async t => {
+  const h = harness(t, true); h.connect(shopA, 'Shop A'); h.connect(shopB, 'Shop B');
+  let refreshes = 0;
+  const requested = [];
+  h.setHandler((url, options) => {
+    if (url.pathname === '/token') {
+      refreshes++;
+      return Response.json({ access_token: 'fresh', refresh_token: 'rotated', expires_in: 3600 });
+    }
+    requested.push(Date.now());
+    return Response.json({ shops: [] });
+  });
+  const key = h.app.store.get('sellerShop:' + shopA).credentialKey;
+  const credential = h.app.store.get(key);
+  credential.oauth.expiresAt = 0; h.app.store.set(key, credential);
+  const a = h.app.sellerShopApi(h.app.store.get('sellerShop:' + shopA));
+  const b = h.app.sellerShopApi(h.app.store.get('sellerShop:' + shopB));
+  await Promise.all([a.request('/shops'), b.request('/shops')]);
+  assert.equal(refreshes, 1);
+  assert.equal(requested.length, 2);
+  assert.ok(requested[1] - requested[0] >= 300);
+  assert.equal(h.app.store.get(key).oauth.refresh_token, 'rotated');
+});
+
+test('scoped order item lookup rejects missing and foreign shop identities', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  const client = h.app.sellerShopApi(h.app.store.get('sellerShop:' + shopA));
+  for (const value of [undefined, shopB]) {
+    h.setHandler(() => Response.json({ orderId, items: [item(value || shopA, { shopId: value })] }));
+    await assert.rejects(client.items(orderId), /Unexpected shop/);
+  }
+  h.setHandler(() => Response.json({ orderId, items: [item()] }));
+  assert.equal((await client.items(orderId)).items[0].shopId, shopA);
+});
+
+test('an image appended during another image send stays in the queue', async t => {
+  const h = harness(t);
+  h.app.store.set('whatsappPhotoQueue', [{ photo: 'first', attempts: 0 }]);
+  h.app.wa.sendPhoto = async () => {
+    const queue = h.app.store.get('whatsappPhotoQueue');
+    h.app.store.set('whatsappPhotoQueue', [...queue, { photo: 'second', attempts: 0 }]);
+  };
+  await h.app.deliverOrderPhotos();
+  assert.equal(h.app.store.get('whatsappPhotoQueue')[0].photo, 'second');
+});
+
+test('encrypted backup and restore preserve connections while removing leases and stale writes', t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  h.app.store.stage(user, { command: 'stock' });
+  const env = { DATA_KEY: h.app.store.key.toString('base64'), DATA_DIR: h.dir, RESTORE_PARENT: h.dir };
+  const run = (...args) => spawnSync(process.execPath, ['src/recovery.js', ...args], { encoding: 'utf8', env });
+  const backup = run('backup', h.dir);
+  assert.equal(backup.status, 0, backup.stderr);
+  const file = backup.stdout.trim().replace('Verified backup: ', '');
+  const restored = run('restore', file);
+  assert.equal(restored.status, 0, restored.stderr);
+  const dir = restored.stdout.trim().replace('Verified restore directory: ', '');
+  const database = new Store(dir, env.DATA_KEY);
+  try {
+    assert.equal(database.get('sellerShop:' + shopA).owner, user);
+    assert.equal(database.db.prepare('SELECT COUNT(*) n FROM actions').get().n, 0);
+    assert.equal(database.acquire(), true);
+  } finally { database.close(); }
+  const wrong = spawnSync(process.execPath, ['src/recovery.js', 'restore', file], {
+    encoding: 'utf8', env: { ...env, DATA_KEY: randomBytes(32).toString('base64') }
+  });
+  assert.notEqual(wrong.status, 0);
+});
+
+test('seller product images are queued with shop labels and retried after WhatsApp failure', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  const enabled = Date.now() - 60000;
+  const jid = '2348111111111@s.whatsapp.net';
+  h.app.store.set('sellerAlertShops', [shopA]);
+  h.app.store.set('sellerAlert:' + shopA, { jid, cursor: enabled });
+  h.setHandler(url => url.pathname === '/orders'
+    ? Response.json({ orders: [{ id: orderId, shopId: shopA, number: '123', createdAt: new Date(enabled + 1000).toISOString() }] })
+    : Response.json({ orderId, items: [item(shopA, { product: { name: 'Glass', sellerSku: 'GLASS', imageUrl: 'https://ng.jumia.is/image.jpg' } })] }));
+  await h.app.scanSellerAlerts();
+  assert.equal(h.app.store.get('whatsappPhotoQueue')[0].jid, jid);
+  h.app.wa.sendPhoto = async () => { throw Error('offline'); };
+  await h.app.deliverOrderPhotos();
+  assert.equal(h.app.store.get('whatsappPhotoQueue')[0].attempts, 1);
+  let photo;
+  h.app.wa.sendPhoto = async (url, caption, destination) => { photo = { url, caption, destination }; };
+  await h.app.deliverOrderPhotos();
+  assert.equal(photo.destination, jid);
+  assert.match(photo.caption, /Shop A.*Glass.*GLASS/);
+  assert.deepEqual(h.app.store.get('whatsappPhotoQueue'), []);
+});
+
+test('Ready to Ship requires the current selected package and submits only once', async t => {
+  const h = harness(t); let writes = 0;
+  const state = { id: randomUUID(), chat: user, order: orderId, expires: Date.now() + 60000,
+    step: 'confirmReady', ids: [itemId], number: 'TRACK' };
+  h.app.fulfillmentSessions.set(user, state);
+  const client = { items: async () => ({ items: [item(shopA, { trackingNumber: 'TRACK' })] }),
+    request: async (path, options) => {
+      writes++;
+      assert.equal(path, '/orders/ready-to-ship');
+      assert.equal(options.body.orderItemIds[0], itemId);
+      return { success: { packages: [{ orderItems: [itemId], trackingNumber: 'TRACK' }] } };
+    } };
+  await h.app.handleFulfillment(user, 'submitReady:' + state.id, undefined, { api: client });
+  await h.app.handleFulfillment(user, 'submitReady:' + state.id, undefined, { api: client });
+  assert.equal(writes, 1);
+  assert.match(textReplies(h), /Ready to Ship/);
+  const stale = { ...state, id: randomUUID() };
+  h.app.fulfillmentSessions.set(user, stale);
+  client.items = async () => ({ items: [item(shopA, { status: 'CANCELED', trackingNumber: 'TRACK' })] });
+  await assert.rejects(h.app.handleFulfillment(user, 'submitReady:' + stale.id, undefined, { api: client }), /status changed/);
+  assert.equal(writes, 1);
+});

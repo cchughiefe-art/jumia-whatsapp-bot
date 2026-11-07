@@ -90,7 +90,7 @@ export class Jumia {
     const rows = Array.isArray(result) ? result : Array.isArray(result?.orders) ? result.orders : [result];
     const order = rows.find(row => typeof row?.orderId === 'string' && row.orderId.toLowerCase() === id.toLowerCase());
     if (!Array.isArray(order?.items)) throw new Error('Jumia did not return items for the requested order');
-    if (this.c.shopId && order.items.some(item => item.shopId && item.shopId !== this.c.shopId)) {
+    if (this.c.shopId && order.items.some(item => item.shopId?.toLowerCase() !== this.c.shopId.toLowerCase())) {
       throw new Error('Unexpected shop on order item');
     }
     return order;
@@ -108,3 +108,4 @@ export class Jumia {
   }
   feedStatus(id) { return this.request('/feeds/' + id); }
 }
+
