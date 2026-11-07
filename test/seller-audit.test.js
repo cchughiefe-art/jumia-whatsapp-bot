@@ -1,3 +1,4 @@
+import { shipmentStatuses, observeShipment, shipmentDetails } from '../src/shipments.js';
 import { Operations, failureCode, authorizeOperations, verifiedBackup } from '../src/operations.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -60,7 +61,7 @@ function harness(t, realLimiter = false) {
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
   }
   context = vm.createContext({
-    Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
+    shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
     resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
     fetch: fetcher, delay: async () => {}, WhatsApp: WA,
     console: { error: (...args) => logs.push(args), log: () => {} },
@@ -71,7 +72,7 @@ function harness(t, realLimiter = false) {
   vm.runInContext(source + `\nglobalThis.audit = {
     store, api, wa, c, stop: telegramStop, pollTelegram, configureAccountAlerts,
     configureSellerAlerts, scanSellerAlerts, deliverSellerNotifications, deliverOrderPhotos, deliverOrderNotices,
-    sellerDashboard, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment,
+    sellerDashboard, scanShipmentWatches, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment,
     fulfillmentSessions, sendWhatsAppNotice, itemMoney, sellerTools
   };`, context);
   const app = context.audit;
@@ -561,4 +562,76 @@ test('failed shop delivery stays durable without blocking a different shop', asy
   await h.app.deliverSellerNotifications();
   assert.equal(h.sent.length,1);assert.equal(h.sent[0].jid,'two@s.whatsapp.net');
   assert.equal(h.app.store.notificationStats().pending,1);assert.equal(h.app.store.notificationStats().sent,1);
+});
+
+test('shipping queues use the updated-date window and paginate with user-bound links', async t => {
+  const h=harness(t);h.connect(shopA,'Shop A');
+  const orders=Array.from({length:12},(_,i)=>({id:'aaaaaaa'+i.toString(16)+'-1111-1111-1111-111111111111',shopId:shopA,number:String(i),status:'SHIPPED'}));
+  h.setHandler(url=>{
+    assert.equal(url.searchParams.get('status'),'SHIPPED');
+    assert.ok(url.searchParams.get('updatedAfter'));assert.equal(url.searchParams.has('createdAfter'),false);
+    return Response.json({orders});
+  });
+  await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':SHIPPED');
+  const body=h.replies.at(-1).body;
+  assert.match(body.text,/89 days/);assert.equal(body.reply_markup.inline_keyboard.flat().filter(b=>b.callback_data.startsWith('seller:item:')).length,10);
+  const next=body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Next page').callback_data;
+  await h.app.sellerDashboard(other,other,next);
+  assert.match(h.replies.at(-1).body.text,/expired/);
+  await h.app.sellerDashboard(user,user,next);
+  assert.match(h.replies.at(-1).body.text,/Page 2/);
+  assert.equal(h.replies.at(-1).body.reply_markup.inline_keyboard.flat().filter(b=>b.callback_data.startsWith('seller:item:')).length,2);
+});
+
+test('shipment details refresh status and queue WhatsApp transitions only for opted-in owners', async t => {
+  const h=harness(t);h.connect(shopA,'Shop A');let status='SHIPPED';
+  const jid='2348111111111@s.whatsapp.net';h.app.store.set('sellerAlert:'+shopA,{jid,cursor:Date.now()});
+  h.setHandler(url=>url.pathname==='/orders' ? Response.json({orders:[{id:orderId,number:'123',shopId:shopA,status}]}) : Response.json({orderId,items:[item(shopA,{status,trackingNumber:'TRACK-123'})]}));
+  await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':SHIPPED');
+  const action=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.callback_data.startsWith('seller:item:')).callback_data;
+  await h.app.sellerDashboard(user,user,action);
+  assert.match(h.replies.at(-1).body.text,/TRACK-123/);
+  const follow=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Follow on WhatsApp').callback_data;
+  await h.app.sellerDashboard(other,other,follow);
+  assert.equal(h.app.store.get('shipmentWatches'),undefined);
+  await h.app.sellerDashboard(user,user,follow);
+  assert.equal(h.app.store.get('shipmentWatches').length,1);
+  status='DELIVERED';await h.app.scanShipmentWatches();
+  assert.equal(h.app.store.notificationStats().pending,1);
+  await h.app.deliverSellerNotifications();assert.match(h.sent.at(-1).text,/Shipment update · Shop A/);assert.match(h.sent.at(-1).text,/Delivered/);
+  await h.app.scanShipmentWatches();assert.equal(h.app.store.notificationStats().pending,undefined);
+  await h.app.sellerDashboard(user,user,action);assert.match(h.replies.at(-1).body.text,/Status history observed/);
+  const stop=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Stop shipment updates').callback_data;
+  await h.app.sellerDashboard(user,user,stop);assert.equal(h.app.store.get('shipmentWatches').length,0);
+});
+
+test('shipment watches stop polling disconnected shops', async t => {
+  const h=harness(t);h.app.store.set('shipmentWatches',[{shopId:shopA,orderId,owner:user,expires:Date.now()+100000}]);
+  await h.app.scanShipmentWatches();assert.equal(h.calls.length,0);assert.equal(h.app.store.get('shipmentWatches').length,0);
+});
+
+test('stopping shipment updates cancels a queued transition before sending', async t => {
+  const h=harness(t);h.connect(shopA,'Shop A');const jid='2348111111111@s.whatsapp.net';
+  h.app.store.set('sellerAlert:'+shopA,{jid,cursor:Date.now()});
+  h.app.store.queueNotification('shipment-event',shopA,{owner:user,jid,watchOrderId:orderId,text:'Delivered'});
+  await h.app.deliverSellerNotifications();
+  assert.equal(h.sent.length,0);assert.equal(h.app.store.notificationStats().cancelled,1);
+});
+
+test('mixed-status shipping orders are checked against scoped items and staff cannot follow', async t => {
+  const h=harness(t);h.connect(shopA,'Shop A');
+  const shop=h.app.store.get('sellerShop:'+shopA);
+  h.app.store.set('sellerShop:'+shopA,{...shop,staff:{[other]:'viewer'}});
+  h.app.store.set('sellerMembership:'+other,['sellerShop:'+shopA]);
+  h.setHandler(url=>url.pathname==='/orders'
+    ? Response.json({orders:[{id:orderId,number:'123',shopId:shopA,status:'PENDING',hasMultipleStatus:true}]})
+    : Response.json({orderId,items:[item(shopA,{status:'SHIPPED',trackingNumber:'TRACK'})]}));
+  await h.app.sellerDashboard(other,other,'seller:orders:'+shopA+':SHIPPED');
+  const action=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.callback_data.startsWith('seller:item:')).callback_data;
+  await h.app.sellerDashboard(other,other,action);
+  const buttons=h.replies.at(-1).body.reply_markup.inline_keyboard.flat();
+  assert.ok(buttons.some(b=>b.text.includes('Refresh shipment')));
+  assert.ok(!buttons.some(b=>b.text.includes('Follow on WhatsApp')));
+  await h.app.sellerDashboard(other,other,action.replace('seller:item:','seller:watch:'));
+  assert.match(h.replies.at(-1).body.text,/Only the shop owner/);
 });

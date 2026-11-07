@@ -259,3 +259,15 @@ test('order queue buttons preserve shop and status scope', async t => {
   await f.tools.openShop(user, user, 'ready', shop);
   assert.deepEqual(f.replies.at(-1).dashboard, [user, user, 'seller:orders:' + shopId + ':READY_TO_SHIP']);
 });
+
+test('Orders menu exposes shipped delivered and exception queues for every shop', async t => {
+  const f=fixture(t);f.connect(user);
+  await f.tools.orderMenu(user,user);
+  const labels=f.replies.at(-1).buttons.flat().map(b=>b.text).join(' ');
+  assert.match(labels,/Shipped/);assert.match(labels,/Delivered/);assert.match(labels,/Returned/);
+  const shop=f.store.get('sellerShop:'+shopId);
+  for(const [kind,status] of [['shipped','SHIPPED'],['delivered','DELIVERED'],['failed','FAILED'],['returned','RETURNED']]) {
+    await f.tools.openShop(user,user,kind,shop);
+    assert.equal(f.replies.at(-1).dashboard[2],'seller:orders:'+shopId+':'+status);
+  }
+});

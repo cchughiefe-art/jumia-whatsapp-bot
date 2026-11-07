@@ -1,3 +1,4 @@
+import { shipmentStatuses, observeShipment, shipmentDetails } from './shipments.js';
 import { Operations, failureCode, authorizeOperations, verifiedBackup, operationsHandler } from './operations.js';
 import { randomUUID, randomInt, createHash } from 'node:crypto';
 import { createOnboarding } from './onboarding.js';
@@ -588,6 +589,7 @@ async function showFeedStatus(chat, id) {
 
 
 const sellerOrderLinks = new Map();
+const sellerOrderPages = new Map();
 const sellerStockDrafts = new Map();
 
 const alertCodeHash = (shopId, code) => createHash('sha256').update(shopId + ':' + code).digest('hex');
@@ -783,7 +785,8 @@ async function deliverSellerNotifications() {
   for (const notice of store.dueNotifications()) {
     const current = store.get('sellerShop:' + notice.tenant);
     const recipient = store.get('sellerAlert:' + notice.tenant);
-    if (!current || current.owner !== notice.payload.owner || recipient?.jid !== notice.payload.jid) {
+    const watchActive = !notice.payload.watchOrderId || (store.get('shipmentWatches') || []).some(w => w.shopId === notice.tenant && w.orderId === notice.payload.watchOrderId && w.owner === notice.payload.owner && w.expires > Date.now());
+    if (!watchActive || !current || current.owner !== notice.payload.owner || recipient?.jid !== notice.payload.jid) {
       store.completeNotification(notice.id, 'cancelled'); continue;
     }
     try {
@@ -798,19 +801,37 @@ async function deliverSellerNotifications() {
   }
 }
 
+async function scanShipmentWatches() {
+  const watches=(store.get('shipmentWatches')||[]).filter(w=>w.expires>Date.now() && store.get('sellerShop:'+w.shopId)?.owner===w.owner);
+  store.set('shipmentWatches',watches);
+  if(!watches.length)return;
+  const start=(store.get('shipmentWatchOffset')||0)%watches.length;
+  for(let n=0;n<Math.min(10,watches.length);n++) {
+    const watch=watches[(start+n)%watches.length], shop=store.get('sellerShop:'+watch.shopId);
+    try {
+      const {items}=await sellerShopApi(shop).items(watch.orderId);
+      if(store.get('sellerShop:'+watch.shopId)?.owner!==watch.owner)continue;
+      observeShipment(store,shop,watch.orderId,watch.number,items);
+    } catch(error) {operations.fail('shipmentTracking',error);}
+  }
+  store.set('shipmentWatchOffset',(start+10)%watches.length);
+}
+
 async function sellerDashboard(user, chat, action, args = []) {
   const memberships = store.get('sellerMembership:' + user) || [];
   const shops = memberships.map(key => store.get(key)).filter(shop => shop && (shop.owner === user || ['viewer', 'packing'].includes(shop.staff?.[user])));
   if (['home:menu', '/start', '/menu', '/shops'].includes(action)) action = 'seller:shops';
   const [, operation, key, argument] = action.split(':');
-  const selection = ['item', 'fulfill'].includes(operation) ? sellerOrderLinks.get(key) : undefined;
-  if (['item', 'fulfill'].includes(operation) && (!selection || selection.user !== user || selection.expires <= Date.now())) {
+  const selection = ['item', 'fulfill', 'watch', 'unwatch'].includes(operation) ? sellerOrderLinks.get(key) : undefined;
+  if (['item', 'fulfill', 'watch', 'unwatch'].includes(operation) && (!selection || selection.user !== user || selection.expires <= Date.now())) {
     return telegramReply(chat, 'This order link expired. Open Recent orders again.');
   }
   const stockLink = operation === 'confirmStock' ? sellerStockDrafts.get(user) :
     operation === 'stockStatus' ? store.get('sellerFeed:' + key) : undefined;
   if (operation === 'stockStatus' && stockLink?.user !== user) return telegramReply(chat, 'This update is not available to your account.');
-  const shopId = selection?.shopId || stockLink?.shopId || key || (shops.length === 1 ? shops[0].id : undefined);
+  const pageSelection = operation === 'page' ? sellerOrderPages.get(key) : undefined;
+  if (operation === 'page' && (!pageSelection || pageSelection.user !== user || pageSelection.expires <= Date.now())) return telegramReply(chat, 'This order list expired. Open Orders again.');
+  const shopId = selection?.shopId || pageSelection?.shopId || stockLink?.shopId || key || (shops.length === 1 ? shops[0].id : undefined);
   const shop = shops.find(entry => entry.id === shopId);
   if ((!operation || operation === 'shops') && shops.length !== 1) {
     return telegramReply(chat, shops.length ? 'My Jumia shops' : 'No connected shops. Send /connect to add one.',
@@ -853,7 +874,7 @@ async function sellerDashboard(user, chat, action, args = []) {
     orderButton('Recent orders', 'seller:orders:' + shop.id),
     ...(role === 'owner' ? [orderButton('Manage products', 'tools:catalog'), orderButton('Update stock', 'tools:search'), orderButton('WhatsApp alerts', 'seller:alerts:' + shop.id), orderButton('Staff access', 'tools:staff')] : []), orderButton('Seller tools', 'tools:home'), ...back
   ]);
-  if (!['orders', 'item', 'fulfill', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
+  if (!['orders', 'page', 'item', 'fulfill', 'watch', 'unwatch', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
   const sellerApi = sellerShopApi(shop);
   if (operation === 'stock') return telegramReply(chat, shop.name +
     '\nEnter /shop_stock ' + shop.id + ' SELLER_SKU NEW_TOTAL. You will see current stock before confirming.', back);
@@ -926,16 +947,32 @@ async function sellerDashboard(user, chat, action, args = []) {
   }
   if (selection) {
     const { items } = await sellerApi.items(selection.orderId);
-    if (!Array.isArray(items) || items.some(item => item.shopId && item.shopId !== shop.id)) {
+    if (!Array.isArray(items) || !items.length || items.some(item => item.shopId?.toLowerCase() !== shop.id)) {
       throw new Error('Order items could not be verified for this shop');
     }
+    const record = observeShipment(store, shop, selection.orderId, selection.number, items);
+    let watches = (store.get('shipmentWatches') || []).filter(w => w.expires > Date.now());
+    if (['watch','unwatch'].includes(operation)) {
+      if (role !== 'owner') return telegramReply(chat, 'Only the shop owner can manage shipment alerts.', back);
+      watches = watches.filter(w => !(w.shopId === shop.id && w.orderId === selection.orderId));
+      if (operation === 'watch') {
+        if (!store.get('sellerAlert:' + shop.id)?.jid) return telegramReply(chat, 'Link WhatsApp in Settings before enabling shipment updates.', back);
+        if (watches.filter(w=>w.owner===user).length>=100) return telegramReply(chat, 'You can follow up to 100 shipments at once.', back);
+        watches.push({shopId:shop.id,orderId:selection.orderId,number:selection.number,owner:user,expires:Date.now()+89*86400000});
+      }
+      store.set('shipmentWatches',watches);
+      sellerTools.record(user, shop.id, operation === 'watch' ? 'Shipment alerts enabled' : 'Shipment alerts disabled', selection.number);
+    }
+    const watching = watches.some(w=>w.shopId===shop.id&&w.orderId===selection.orderId&&w.owner===shop.owner);
     await sendOrderImages(chat, items);
     const lines = items.map(item => [
       item.product?.name || 'Unnamed item', item.product?.variation, item.product?.sellerSku,
       item.quantity == null ? null : 'Qty ' + item.quantity, itemMoney(item), item.status
     ].filter(Boolean).join(' · '));
     return telegramReply(chat, shop.name + '\nOrder ' + selection.number + '\n\n' +
-      (lines.join('\n') || 'No items returned.'), [
+      (lines.join('\n') || 'No items returned.') + '\n\n' + shipmentDetails(record, items) + (watching ? '\nWhatsApp shipment updates: enabled' : ''), [
+        orderButton('🔄 Refresh shipment', 'seller:item:' + (selection.root || key)),
+        ...(role === 'owner' ? [orderButton(watching ? 'Stop shipment updates' : 'Follow on WhatsApp', 'seller:' + (watching ? 'unwatch:' : 'watch:') + (selection.root || key))] : []),
         ...(role !== 'viewer' && pendingUnpacked(items).length ? [scopedButton('Choose drop-off centre', 'pack:' + selection.orderId)] : []),
         ...(role !== 'viewer' && items.some(item => item.status === 'PENDING' && item.trackingNumber) ? [scopedButton('Mark Ready to Ship', 'ready:' + selection.orderId)] : []),
         ...(role !== 'viewer' && items.some(item => item.status === 'READY_TO_SHIP' && item.trackingNumber) ? [scopedButton('Get shipping label', 'label:' + selection.orderId)] : []),
@@ -944,24 +981,41 @@ async function sellerDashboard(user, chat, action, args = []) {
   }
   const end = Date.now();
   const orders = [];
-  const status = ['PENDING','READY_TO_SHIP'].includes(argument) ? argument : undefined;
-  for await (const page of sellerApi.orders({ size: 10, sort: 'DESC', status,
-    createdAfter: apiDate(end - 7 * 86400000), createdBefore: apiDate(end) })) {
-    orders.push(...page.filter(order => order.shopId === shop.id && orderIdPattern.test(order.id) && (!status || order.status === status)));
-    if (orders.length >= 10) break;
+  const status = pageSelection?.status || (Object.hasOwn(shipmentStatuses, argument) ? argument : undefined);
+  const offset = pageSelection?.offset || 0;
+  const shipping = ['SHIPPED','DELIVERED','FAILED','RETURNED'].includes(status);
+  const dates = shipping ? {updatedAfter:apiDate(end-89*86400000),updatedBefore:apiDate(end)} : {createdAfter:apiDate(end-7*86400000),createdBefore:apiDate(end)};
+  for await (const page of sellerApi.orders({ size: 25, sort: 'DESC', status, ...dates })) {
+    for (const order of page) {
+      if (order.shopId?.toLowerCase() !== shop.id || !orderIdPattern.test(order.id)) continue;
+      if (status && order.status !== status) {
+        if (!order.hasMultipleStatus) continue;
+        const result = await sellerApi.items(order.id);
+        if (!result.items.some(item => item.status === status)) continue;
+      }
+      if (!orders.some(saved=>saved.id===order.id)) orders.push(order);
+    }
+    if (orders.length > offset+10) break;
   }
   for (const [token, link] of sellerOrderLinks) {
     if (link.expires <= end) sellerOrderLinks.delete(token);
   }
-  const buttons = orders.slice(0, 10).map(order => {
+  const buttons = orders.slice(offset, offset+10).map(order => {
     const token = randomUUID();
     const number = order.number || order.id;
     sellerOrderLinks.set(token, { user, shopId: shop.id, orderId: order.id, number, expires: end + 300000 });
     return orderButton('Order ' + number + ' · ' + (order.status || 'Unknown'), 'seller:item:' + token);
   });
   while (sellerOrderLinks.size > 1000) sellerOrderLinks.delete(sellerOrderLinks.keys().next().value);
-  return telegramReply(chat, shop.name + '\n' + (status === 'PENDING' ? '⏳ Pending orders' : status === 'READY_TO_SHIP' ? '🚚 Ready to ship' : '📦 Recent orders') + '\n\n' + (buttons.length ? 'Tap an order to see its items.' :
-    'No shop-verified orders found in the last seven days.'), [...buttons, ...back]);
+  const pagination = [];
+  for (const [label, next] of [['Previous page',offset-10],['Next page',offset+10]]) {
+    if (next < 0 || (next > offset && orders.length <= next)) continue;
+    const token = randomUUID(); sellerOrderPages.set(token,{user,shopId:shop.id,status,offset:next,expires:end+300000});
+    pagination.push(...orderButton(label,'seller:page:'+token));
+  }
+  for (const [token,link] of sellerOrderPages) if(link.expires<=end)sellerOrderPages.delete(token);
+  while(sellerOrderPages.size>1000)sellerOrderPages.delete(sellerOrderPages.keys().next().value);
+  return telegramReply(chat, shop.name + '\n' + (shipmentStatuses[status] || 'Recent orders') + '\n' + (shipping ? 'Updated in the last 89 days' : 'Created in the last 7 days') + '\nPage ' + (offset/10+1) + '\n\n' + (buttons.length ? 'Tap an order for items, tracking numbers and status history.' : 'No shop-verified orders found in this period.'), [...buttons, ...(pagination.length ? [pagination] : []), orderButton('Order sections','tools:orderMenu'), ...back]);
 }
 
 async function pollTelegram() {
@@ -1417,6 +1471,7 @@ async function tick() {
     }
     if (wa.online) await deliverOrderPhotos().catch(() => console.error('WhatsApp photo delivery deferred'));
     if (telegramEnabled) {
+      await scanShipmentWatches();
       await scanSellerAlerts();
       await scanStockWatches();
       await sellerTools.tick().catch(() => console.error('Seller tools background check deferred'));
