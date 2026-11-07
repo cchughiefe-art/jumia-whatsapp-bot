@@ -73,6 +73,10 @@ export class Jumia {
     let token; const tokens = new Set();
     do {
       const page = await this.request(path, { query: { ...query, token } });
+      if (path === '/shops' && Array.isArray(page)) {
+        yield page;
+        return;
+      }
       if (!Array.isArray(page[field])) throw new Error(`Unexpected ${field} response`);
       yield page[field]; token = page.nextToken;
       if (token && tokens.has(token)) throw new Error('Repeated pagination token; stopping incomplete scan');
