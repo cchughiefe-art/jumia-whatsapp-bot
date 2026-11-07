@@ -216,3 +216,46 @@ test('WhatsApp setup prompts for the code without requiring a shop ID or a comma
   await f.tools.handle(user, user, '123456');
   assert.equal(f.replies.find(entry => entry.op === 'alertVerify').input, '123456');
 });
+
+
+test('seller dashboards share a compact layout while names and settings stay isolated', async t => {
+  const f = fixture(t);
+  f.connect(user, shopId, 'Bright Accessories');
+  f.connect(other, secondShop, 'Other Seller');
+  await f.tools.menu(user, user);
+  const first = f.replies.at(-1);
+  assert.equal(first.buttons.length, 3);
+  assert.equal(first.buttons.flat().length, 6);
+  assert.match(first.text, /Bright Accessories/);
+  assert.doesNotMatch(first.text, /Other Seller/);
+  await f.tools.menu(other, other);
+  assert.deepEqual(f.replies.at(-1).buttons, first.buttons);
+  assert.match(f.replies.at(-1).text, /Other Seller/);
+  assert.doesNotMatch(f.replies.at(-1).text, /Bright Accessories/);
+  await f.tools.settings(user, user);
+  assert.ok(f.replies.at(-1).buttons.flat().some(b => b.text.includes('Staff access')));
+  assert.ok(!f.replies.at(-1).buttons.flat().some(b => b.text.includes('Platform administration')));
+  await f.tools.settings(owner, owner);
+  assert.ok(f.replies.at(-1).buttons.flat().some(b => b.text.includes('Platform administration')));
+});
+
+test('staff dashboard retains the layout without exposing owner settings', async t => {
+  const f = fixture(t); f.connect(user);
+  const shop = f.store.get('sellerShop:' + shopId);
+  f.store.set('sellerShop:' + shopId, { ...shop, staff: { [other]: 'viewer' } });
+  f.store.set('sellerMembership:' + other, ['sellerShop:' + shopId]);
+  await f.tools.menu(other, other);
+  assert.match(f.replies.at(-1).text, /View-only access/);
+  assert.equal(f.replies.at(-1).buttons.flat().length, 6);
+  await f.tools.settings(other, other);
+  assert.ok(!f.replies.at(-1).buttons.flat().some(b => /Staff access|Disconnect|WhatsApp|administration/.test(b.text)));
+});
+
+test('order queue buttons preserve shop and status scope', async t => {
+  const f = fixture(t); f.connect(user);
+  const shop = f.store.get('sellerShop:' + shopId);
+  await f.tools.openShop(user, user, 'pending', shop);
+  assert.deepEqual(f.replies.at(-1).dashboard, [user, user, 'seller:orders:' + shopId + ':PENDING']);
+  await f.tools.openShop(user, user, 'ready', shop);
+  assert.deepEqual(f.replies.at(-1).dashboard, [user, user, 'seller:orders:' + shopId + ':READY_TO_SHIP']);
+});

@@ -110,7 +110,7 @@ test('product form ignores navigation callbacks instead of validating an empty v
   const f=fixture(t);await f.tools.catalog.begin(user,user,{shopId});
   f.tools.flows.set(user,{kind:'catalogInput',expires:Date.now()+600000});
   const handled=await f.tools.handle(user,user,'','home:menu');
-  assert.equal(handled,false);assert.equal(f.tools.flows.has(user),false);
+  assert.equal(handled,true);assert.equal(f.tools.flows.has(user),false);
   assert.equal(f.replies.some(r=>/Enter a value up to/.test(r.text)),false);
   await f.tools.catalog.prompt(user,user);await f.tools.handle(user,user,'');
   assert.match(f.replies.at(-1).text,/text reply/);assert.equal(f.tools.flows.has(user),true);

@@ -69,7 +69,7 @@ async function telegram(method, body) {
 async function telegramReply(chat, text, buttons) {
   const characters = Array.from(text);
   for (let i = 0; i < characters.length; i += 1800) {
-    await telegram('sendMessage', { chat_id: chat, text: characters.slice(i, i + 1800).join(''), ...(i + 1800 >= characters.length ? { reply_markup: { inline_keyboard: buttons === startMenu ? buttons : [...(buttons || []), homeButton] } } : {}) });
+    await telegram('sendMessage', { chat_id: chat, text: characters.slice(i, i + 1800).join(''), ...(i + 1800 >= characters.length ? { reply_markup: { inline_keyboard: buttons === startMenu || text.startsWith('🏪 Seller Dashboard') || text.startsWith('🏪 Welcome to your seller dashboard') || buttons?.flat().some(button => ['home:menu','tools:home'].includes(button.callback_data)) ? buttons : [...(buttons || []), homeButton] } } : {}) });
   }
 }
 
@@ -914,9 +914,10 @@ async function sellerDashboard(user, chat, action, args = []) {
   }
   const end = Date.now();
   const orders = [];
-  for await (const page of sellerApi.orders({ size: 10, sort: 'DESC',
+  const status = ['PENDING','READY_TO_SHIP'].includes(argument) ? argument : undefined;
+  for await (const page of sellerApi.orders({ size: 10, sort: 'DESC', status,
     createdAfter: apiDate(end - 7 * 86400000), createdBefore: apiDate(end) })) {
-    orders.push(...page.filter(order => order.shopId === shop.id && orderIdPattern.test(order.id)));
+    orders.push(...page.filter(order => order.shopId === shop.id && orderIdPattern.test(order.id) && (!status || order.status === status)));
     if (orders.length >= 10) break;
   }
   for (const [token, link] of sellerOrderLinks) {
@@ -929,7 +930,7 @@ async function sellerDashboard(user, chat, action, args = []) {
     return orderButton('Order ' + number + ' · ' + (order.status || 'Unknown'), 'seller:item:' + token);
   });
   while (sellerOrderLinks.size > 1000) sellerOrderLinks.delete(sellerOrderLinks.keys().next().value);
-  return telegramReply(chat, shop.name + '\n\n' + (buttons.length ? 'Tap an order to see its items.' :
+  return telegramReply(chat, shop.name + '\n' + (status === 'PENDING' ? '⏳ Pending orders' : status === 'READY_TO_SHIP' ? '🚚 Ready to ship' : '📦 Recent orders') + '\n\n' + (buttons.length ? 'Tap an order to see its items.' :
     'No shop-verified orders found in the last seven days.'), [...buttons, ...back]);
 }
 

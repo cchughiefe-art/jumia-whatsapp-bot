@@ -7,7 +7,7 @@ const digest = text => createHash('sha256').update(text).digest('hex');
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const token = () => randomBytes(12).toString('hex');
 const row = (text, action) => [{ text, callback_data: 'tools:' + action }];
-const home = row('Seller tools', 'home');
+const home = row('🏠 Dashboard', 'home');
 const community = { name: 'Community', shops: 50, staff: 20, days: 0, price: 0 };
 
 export class SellerTools {
@@ -93,14 +93,32 @@ export class SellerTools {
   async menu(user, chat) {
     this.flows.delete(user);
     const shops = await this.shops(user);
-    const name = shops.length ? shops.length + ' connected shop' + (shops.length === 1 ? '' : 's') : 'Connect your first Jumia shop';
-    return this.reply(chat, 'Seller tools\n' + name, [
-      row('Connect Jumia / add another shop', 'connect'), row('Manage / add products', 'catalog'), row('Find a product', 'search'), row('Orders and packing', 'orders'),
-      row('WhatsApp alerts for all my shops', 'whatsapp'), row('Daily summary and reminders', 'schedule'),
-      row('Shipping label sheet', 'labels'), row('Connection recovery', 'health'), row('Staff access', 'staff'), row('Saved drop-off centre', 'dropoff'),
-      row('Action history', 'history'), row('Plans and subscriptions', 'plans'), row('Support', 'support'),
-      row('Disconnect a shop', 'disconnect'), row('Try the demo', 'demo'),
-      ...(user === this.owner ? [row('Admin overview', 'admin')] : [])
+    if (!shops.length) return this.reply(chat, '🏪 Welcome to your seller dashboard\n\nConnect your first Jumia shop to manage orders and products here.', [
+      row('🔗 Connect my shop', 'connect'), row('👀 Try the demo', 'demo'), row('💬 Get help', 'support')
+    ]);
+    const owned = shops.filter(shop => shop.owner === user);
+    const name = shops.length === 1 ? shops[0].name : shops.length + ' connected shops';
+    const role = owned.length === shops.length ? 'Shop owner' : owned.length ? 'Owner and staff access' : shops.every(shop => shop.staff?.[user] === 'viewer') ? 'View-only access' : 'Packing staff access';
+    const alerts = owned.length ? '\nWhatsApp alerts: ' + ((this.store.get('sellerAlert:account:' + user)?.jid || (user === this.owner && this.config.ownerPhone)) ? (this.wa?.online ? 'Connected' : 'Connection needs attention') : 'Not linked yet') : '';
+    return this.reply(chat, '🏪 Seller Dashboard\n' + name + '\n' + role + alerts + '\n\nWhat would you like to do?', [
+      [...row('📦 Orders', 'orderMenu'), ...row('🛍 Products', 'catalog')],
+      [...row('🖨 Shipping labels', 'labels'), ...row('📋 Activity', 'history')],
+      [...row('⚙️ Settings', 'settings'), ...row('💬 Help', 'help')]
+    ]);
+  }
+  async settings(user, chat) {
+    const shops = await this.shops(user), owns = shops.some(shop => shop.owner === user);
+    return this.reply(chat, '⚙️ Settings\n\nManage your connections and preferences.', [
+      ...(owns ? [row('📱 WhatsApp alerts', 'whatsapp'), row('🔔 Summaries and reminders', 'schedule'), row('👥 Staff access', 'staff'), row('📍 Preferred drop-off centre', 'dropoff')] : []),
+      row('🩺 Connection status', 'health'),
+      ...(owns ? [row('🔗 Connect another shop', 'connect'), row('💳 My plan', 'plans'), row('Disconnect a shop', 'disconnect')] : []),
+      ...(user === this.owner ? [row('🔐 Platform administration', 'admin')] : []), home
+    ]);
+  }
+  async orderMenu(user, chat) {
+    return this.reply(chat, '📦 Orders\n\nChoose a queue. If you have multiple shops, choose the shop next.', [
+      [...row('⏳ Pending', 'pending'), ...row('🚚 Ready to ship', 'ready')],
+      row('All recent orders', 'orders'), home
     ]);
   }
   async pickShop(user, chat, kind, ownedOnly = false) {
@@ -111,7 +129,7 @@ export class SellerTools {
   }
   async openShop(user, chat, kind, shop) {
     if (kind === 'catalog') return this.catalog.menu(user, chat, shop);
-    if (kind === 'orders') return this.dashboard(user, chat, 'seller:orders:' + shop.id);
+    if (['orders','pending','ready'].includes(kind)) return this.dashboard(user, chat, 'seller:orders:' + shop.id + (kind === 'orders' ? '' : ':' + (kind === 'pending' ? 'PENDING' : 'READY_TO_SHIP')));
     if (kind === 'search') {
       this.flows.set(user, { kind: 'search', shopId: shop.id, expires: Date.now() + 600000 });
       return this.reply(chat, shop.name + '\nSend a product name or seller SKU.', [home]);
@@ -378,15 +396,16 @@ export class SellerTools {
     if (action && !toolAction) this.flows.delete(user);
     const flow = this.flows.get(user);
     const legacyStaff = this.config.shopId && (this.store.get('staff:' + this.config.shopId) || []).some(entry => entry.id === user);
+    const dashboardNav = !legacyStaff && (['/start','/menu','/tools','/cancel'].includes(input) || action === 'home:menu' || action === 'home:setup');
     const newStart = (/^\/start(?:\s|$)/.test(input) || action === 'home:menu') && user !== this.owner &&
       !legacyStaff && !(this.store.get('sellerMembership:' + user) || []).length;
-    if (!toolAction && !join && !command && !newStart && !(flow && !action && !input.startsWith('/')) && input !== '/tools') return false;
+    if (!toolAction && !join && !command && !newStart && !dashboardNav && !(flow && !action && !input.startsWith('/')) && input !== '/tools') return false;
     if (updateId !== undefined && !this.store.acceptMessage('telegram:' + updateId)) return true;
     if (toolAction) this.flows.delete(user);
     if (action && callbackId) await this.telegram('answerCallbackQuery', { callback_query_id: callbackId }).catch(() => {});
     try {
       if (join) { await this.join(user, chat, join[1]); return true; }
-      if (newStart) { await this.menu(user, chat); return true; }
+      if (newStart || dashboardNav) { await this.menu(user, chat); return true; }
       if (command) { await this.command(user, chat, command[1], command[2] || ''); return true; }
       if (input === '/tools') { await this.menu(user, chat); return true; }
       if (!toolAction && !action && flow) {
@@ -420,10 +439,13 @@ export class SellerTools {
       }
       const [, operation, key] = action.split(':');
       if (operation === 'home') await this.menu(user, chat);
+      else if (operation === 'settings') await this.settings(user, chat);
+      else if (operation === 'orderMenu') await this.orderMenu(user, chat);
+      else if (operation === 'help') await this.reply(chat, '💬 Help\n\nOrders: open an order to pack it or get its shipping label.\nProducts: browse listings, change stock or add a product. Only shop owners can change listings.\nSettings: link WhatsApp, manage staff and set reminders.\n\nTap Dashboard or send /start whenever you want to start again. Product drafts can be resumed from Products.', [row('Contact support', 'support'), row('My support requests', 'tickets'), home]);
       else if (operation === 'connect') {
         this.begin(user);
         await this.reply(chat, 'Connect Jumia\nOpen Vendor Center API settings and copy your Client ID and Refresh Token.\n\nSend /credentials CLIENT_ID REFRESH_TOKEN here. The message is deleted before verification. Setup expires in 10 minutes.', [home]);
-      } else if (['catalog', 'search', 'orders'].includes(operation) && !key) await this.pickShop(user, chat, operation);
+      } else if (['catalog', 'search', 'orders', 'pending', 'ready'].includes(operation) && !key) await this.pickShop(user, chat, operation);
       else if (['staff', 'disconnect', 'dropoff'].includes(operation) && !key) await this.pickShop(user, chat, operation, true);
       else if (operation === 'whatsapp') {
         this.flows.set(user, { kind: 'whatsapp', expires: Date.now() + 300000 });
@@ -453,7 +475,7 @@ export class SellerTools {
         const link = this.links.get(key);
         if (!link || link.user !== user || link.kind !== operation || link.expires <= Date.now()) throw new Error('This button expired. Open Seller tools again.');
         const value = link.value;
-        if (['catalog', 'search', 'orders', 'staff', 'disconnect', 'dropoff'].includes(operation)) {
+        if (['catalog', 'search', 'orders', 'pending', 'ready', 'staff', 'disconnect', 'dropoff'].includes(operation)) {
           const shop = (await this.shops(user)).find(shop => shop.id === value && (!['staff', 'disconnect', 'dropoff'].includes(operation) || shop.owner === user));
           if (!shop) throw new Error('This shop is not available to your account.');
           await this.openShop(user, chat, operation, shop);
