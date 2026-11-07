@@ -5,7 +5,7 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const ttl = 10 * 60 * 1000;
 
-export function createOnboarding(store, existingShop, reservedShops = async () => new Set(existingShop ? [existingShop.toLowerCase()] : [])) {
+export function createOnboarding(store, existingShop, reservedShops = async () => new Set(existingShop ? [existingShop.toLowerCase()] : []), canConnect = () => undefined) {
   const sessions = new Map();
   function begin(user) {
     for (const [id, session] of sessions) if (session.expires <= Date.now()) sessions.delete(id);
@@ -54,6 +54,8 @@ export function createOnboarding(store, existingShop, reservedShops = async () =
       const shopKey = 'sellerShop:' + shop.id.toLowerCase();
       const saved = store.get(shopKey);
       if (pending.reserved?.has(shop.id.toLowerCase()) || shop.id.toLowerCase() === existingShop?.toLowerCase() || (saved && saved.owner !== user)) return 'That shop already has an owner on this bot.';
+      const limitError = canConnect(user, shop.id);
+      if (limitError) return limitError;
       const credentialKey = 'sellerCredential:' + user + ':' + digest(pending.clientId);
       if (!pending.credentialSaved) store.set(credentialKey, { clientId: pending.clientId, oauth: pending.oauth });
       store.set(shopKey, { ...saved, ...shop, owner: user, credentialKey });

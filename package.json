@@ -9,14 +9,14 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env src/main.js",
     "test": "node --test",
-    "check": "node --check src/main.js && node --check src/jumia.js && node --check src/commands.js && node --check src/whatsapp.js && node --check src/monitor.js && node --check src/store.js && node --check src/onboarding.js && node --check src/recovery.js && node --check auto-update.mjs",
+    "check": "node --check src/main.js && node --check src/jumia.js && node --check src/commands.js && node --check src/whatsapp.js && node --check src/monitor.js && node --check src/store.js && node --check src/onboarding.js && node --check src/recovery.js && node --check src/seller-tools.js && node --check src/label-layouts.js && node --check auto-update.mjs",
     "keygen": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('base64'))\"",
     "reset-wa": "node --env-file-if-exists=.env src/reset-wa.js"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "7.0.0-rc14",
+    "pdf-lib": "1.17.1",
     "pino": "10.4.0",
     "qrcode-terminal": "0.12.0"
   }
 }
-

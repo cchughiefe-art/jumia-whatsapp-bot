@@ -1,5 +1,6 @@
 import { randomUUID, randomInt, createHash } from 'node:crypto';
 import { createOnboarding } from './onboarding.js';
+import { SellerTools } from './seller-tools.js';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -39,7 +40,7 @@ const onboarding = createOnboarding(store, c.shopId, async () => {
   }
   if (!reserved.size) throw new Error('Existing owner shops could not be verified');
   return reserved;
-});
+}, (user, shopId) => sellerTools.canConnect(user, shopId));
 
 const telegramToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
 const telegramOwner = process.env.TELEGRAM_OWNER_ID?.trim();
@@ -88,6 +89,7 @@ const startMenu = [
 const homeButton = [{ text: '🏠 Dashboard', callback_data: 'home:menu' }];
 const needsAttention = [{ text: 'Needs attention', callback_data: 'home:attention' }];
 startMenu.unshift(needsAttention);
+startMenu.push([{ text: 'Seller tools and setup', callback_data: 'tools:home' }]);
 const homeText = '🏪 Jumia Seller Dashboard\n\nChoose what you want to do below. New order alerts arrive on WhatsApp.\n\nType /help for the full command list.';
 
 function stockButtons(choices) {
@@ -266,8 +268,9 @@ async function pendingOrders(chat, status = 'PENDING', offset = 0, orderNumber) 
 
 async function showPendingOrder(chat, id) {
   if (!orderIdPattern.test(id)) return;
-  const { items } = await api.items(id);
+  const { items, orderNumber } = await api.items(id);
   if (!Array.isArray(items)) throw new Error('Jumia did not return an item list');
+  await sendOrderImages(chat, items);
   const lines = items.map(item => [
     item.product?.name || 'Unnamed item',
     item.product?.variation,
@@ -281,7 +284,7 @@ async function showPendingOrder(chat, id) {
   if (pendingUnpacked(items).length) buttons.unshift(orderButton('Choose drop-off centre', 'pack:' + id));
   if (items.some(item => item.status === 'PENDING' && item.trackingNumber)) buttons.unshift(orderButton('Mark Ready to Ship', 'ready:' + id));
   if (items.some(item => item.status === 'READY_TO_SHIP' && item.trackingNumber)) buttons.unshift(orderButton('Get shipping label', 'label:' + id));
-  return telegramReply(chat, 'Order ' + id + '\n\n' + (lines.join('\n') || 'No items returned.'),
+  return telegramReply(chat, 'Order ' + (orderNumber || id) + '\n\n' + (lines.join('\n') || 'No items returned.'),
     buttons);
 }
 
@@ -325,6 +328,8 @@ async function sendShippingLabel(chat, label) {
   body.set('chat_id', String(chat));
   body.set('document', new Blob([pdf], { type: 'application/pdf' }), name + '-shipping-label.pdf');
   await telegram('sendDocument', body);
+  sellerTools.record(String(chat), undefined, 'Shipping label downloaded', label.trackingNumber);
+  await sellerTools.offerLabel(chat, label);
 }
 
 function rememberFulfillment(id) {
@@ -399,6 +404,9 @@ async function handleFulfillment(chat, action, tracking, scope) {
     const ids = [...state.selected];
     const { orderItems } = await orderApi.request('/orders/shipment-providers', { query: { orderItemId: ids } });
     const providers = availableProviders(orderItems, ids);
+    const shopId = scope?.shopId || state.eligible[0]?.shopId;
+    const preferred = shopId && store.get('dropoff:' + shopId);
+    providers.sort((a, b) => Number(b.id === preferred?.id) - Number(a.id === preferred?.id));
     if (!providers.length) {
       await telegramReply(chat, 'No shared drop-off centre for this selection. Choose a smaller package.');
       return showPackageSelection(chat, state, button);
@@ -411,6 +419,8 @@ async function handleFulfillment(chat, action, tracking, scope) {
     const provider = state.providers[Number(index)];
     if (!provider) return;
     state.provider = provider;
+    const shopId = scope?.shopId || state.items[0]?.shopId;
+    if (shopId) store.set('dropoff:' + shopId, { id: provider.id, name: provider.name });
     state.step = provider.trackingRequired ? 'tracking' : 'confirmPack';
     const summary = state.items.map(item => [item.product?.name || item.id, item.product?.variation, item.product?.sellerSku].filter(Boolean).join(' · ')).join('\n');
     if (provider.trackingRequired) return telegramReply(chat, 'Centre: ' + provider.name + '\n' + summary + '\nThis centre requires a tracking code. Send ' + (scope ? scope.tracking(state.id) : '/tracking CODE') + '.', back);
@@ -472,6 +482,7 @@ async function handleFulfillment(chat, action, tracking, scope) {
     }
     const packages = result.success?.packages || [];
     const packedIds = new Set(packages.flatMap(entry => entry.orderItems || []));
+    if (state.ids.every(id => packedIds.has(id))) sellerTools.record(String(chat), scope?.shopId || fresh[0]?.shopId, 'Order packed', state.order);
     const trackingNumbers = [...new Set(packages.map(entry => entry.trackingNumber).filter(Boolean))];
     return telegramReply(chat, state.ids.every(id => packedIds.has(id)) &&
       !result.error?.packages?.length && !result.error?.orderItems?.length
@@ -487,6 +498,7 @@ async function handleFulfillment(chat, action, tracking, scope) {
     if (!scope) rememberFulfillment(state.order);
     const result = await orderApi.request('/orders/ready-to-ship', { method: 'POST', body: { orderItemIds: state.ids } });
     const confirmed = result.success?.packages?.flatMap(entry => entry.orderItemIds || entry.orderItems || []) || [];
+    if (state.ids.every(id => confirmed.includes(id))) sellerTools.record(String(chat), scope?.shopId || fresh[0]?.shopId, 'Ready to Ship', state.order);
     return telegramReply(chat, state.ids.every(id => confirmed.includes(id)) && !result.error?.orderItems?.length
       ? 'Ready to Ship. Refresh the order to get the label.'
       : 'Jumia did not confirm every item as Ready to Ship. Refresh the order to see what changed.', back);
@@ -573,6 +585,12 @@ const sellerTokenQueues = new Map();
 const sellerRequestQueues = new Map();
 
 function sellerShopApi(shop) {
+  if (shop.legacy) {
+    const client = new Jumia({ ...c, shopId: shop.id }, store);
+    client.token = force => api.token(force);
+    client.limited = fn => api.limited(fn);
+    return client;
+  }
   const connection = store.get(shop.credentialKey);
   if (!connection?.oauth) throw new Error('Shop connection missing');
   const scopedStore = {
@@ -580,6 +598,7 @@ function sellerShopApi(shop) {
     set: (key, value) => {
       if (key !== 'oauth') throw new Error('Unexpected credential field');
       const current = store.get(shop.credentialKey);
+      if (!current) throw new Error('Shop connection was removed');
       store.set(shop.credentialKey, { ...current, oauth: value });
     }
   };
@@ -655,7 +674,7 @@ async function configureAccountAlerts(user, chat, operation, input) {
     const setting = store.get('sellerAlert:' + account.id);
     store.transaction(() => {
       const owned = (store.get('sellerMembership:' + user) || []).map(key => store.get(key))
-        .filter(shop => shop?.owner === user);
+        .filter(shop => shop?.owner === user && !shop.legacy);
       const active = new Set(store.get('sellerAlertShops') || []);
       active.delete(account.id);
       if (user === telegramOwner && (setting?.jid || (operation === 'alertSet' && input === 'off'))) {
@@ -687,7 +706,7 @@ async function scanSellerAlerts() {
     const active = new Set(store.get('sellerAlertShops') || []);
     for (const key of store.get('sellerMembership:' + user) || []) {
       const shop = store.get(key);
-      if (shop?.owner !== user) continue;
+      if (shop?.owner !== user || shop.legacy) continue;
       const prior = store.get('sellerAlert:' + shop.id);
       if (prior?.jid !== setting.jid) store.set('sellerAlert:' + shop.id, { jid: setting.jid, cursor: setting.cursor, enabledAt: setting.cursor });
       active.add(shop.id);
@@ -737,528 +756,7 @@ async function scanSellerAlerts() {
             });
           } catch {
             failed = true;
-            console.error('Connected seller order delivery deferred');
-          }
-        }
-      }
-      const latest = store.get(key);
-      if (!failed && latest?.jid === setting.jid && latest.cursor === setting.cursor) {
-        store.set(key, { ...latest, cursor: end, enabledAt: setting.enabledAt || setting.cursor });
-      }
-    } catch { console.error('Connected seller order alert scan deferred'); }
-  }
-}
-
-async function sellerDashboard(user, chat, action, args = []) {
-  const memberships = store.get('sellerMembership:' + user) || [];
-  const shops = memberships.map(key => store.get(key)).filter(shop => shop && (shop.owner === user || ['viewer', 'packing'].includes(shop.staff?.[user])));
-  const [, operation, key, argument] = action.split(':');
-  const selection = ['item', 'fulfill'].includes(operation) ? sellerOrderLinks.get(key) : undefined;
-  if (['item', 'fulfill'].includes(operation) && (!selection || selection.user !== user || selection.expires <= Date.now())) {
-    return telegramReply(chat, 'This order link expired. Open Recent orders again.');
-  }
-  const stockLink = operation === 'confirmStock' ? sellerStockDrafts.get(user) :
-    operation === 'stockStatus' ? store.get('sellerFeed:' + key) : undefined;
-  if (operation === 'stockStatus' && stockLink?.user !== user) return telegramReply(chat, 'This update is not available to your account.');
-  const shopId = selection?.shopId || stockLink?.shopId || key || (shops.length === 1 ? shops[0].id : undefined);
-  const shop = shops.find(entry => entry.id === shopId);
-  if ((!operation || operation === 'shops') && shops.length !== 1) {
-    return telegramReply(chat, shops.length ? 'My Jumia shops' : 'No connected shops. Send /connect to add one.',
-      shops.map(entry => orderButton(entry.name, 'seller:open:' + entry.id)));
-  }
-  if (!shop) return telegramReply(chat, 'This shop is not available to your account.');
-  const back = [orderButton('My shops', 'seller:shops')];
-  const role = shop.owner === user ? 'owner' : shop.staff[user];
-  if (operation === 'fulfill' && role === 'viewer') return telegramReply(chat, 'Your role is view-only.', back);
-  if (['staff', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation) && role !== 'owner') return telegramReply(chat, 'Only the shop owner can do that.', back);
-  if (['alerts', 'alertSet', 'alertVerify'].includes(operation)) {
-    if (role !== 'owner') return telegramReply(chat, 'Only the shop owner can manage alerts.', back);
-    return configureAccountAlerts(user, chat, operation, args[0]);
-  }
-  if (operation === 'staff') {
-    const [id, access] = args;
-    if (id === user || !/^[1-9]\d{0,15}$/.test(id || '') || !['viewer', 'packing', 'off'].includes(access)) return telegramReply(chat, 'Invalid staff assignment.', back);
-    store.transaction(() => {
-      const key = 'sellerShop:' + shop.id.toLowerCase();
-      const staff = { ...shop.staff };
-      if (access === 'off') delete staff[id];
-      else staff[id] = access;
-      store.set(key, { ...shop, staff });
-      const links = (store.get('sellerMembership:' + id) || []).filter(link => link !== key);
-      store.set('sellerMembership:' + id, access === 'off' ? links : [...links, key]);
-    });
-    fulfillmentSessions.delete(id);
-    return telegramReply(chat, shop.name + ' · Staff access ' + (access === 'off' ? 'removed' : 'saved: ' + access), back);
-  }
-  if (!operation || operation === 'shops' || operation === 'open') return telegramReply(chat, shop.name + (role === 'owner' ? '\nManage staff: /shop_staff ' + shop.id + ' TELEGRAM_ID viewer|packing|off' : ''), [
-    orderButton('Recent orders', 'seller:orders:' + shop.id),
-    ...(role === 'owner' ? [orderButton('Update stock', 'seller:stock:' + shop.id), orderButton('WhatsApp alerts', 'seller:alerts:' + shop.id)] : []), ...back
-  ]);
-  if (!['orders', 'item', 'fulfill', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
-  const sellerApi = sellerShopApi(shop);
-  if (operation === 'stock') return telegramReply(chat, shop.name +
-    '\nEnter /shop_stock ' + shop.id + ' SELLER_SKU NEW_TOTAL. You will see current stock before confirming.', back);
-  if (operation === 'stageStock') {
-    const [sku, total] = args;
-    if (!sku || !/^(?:0|[1-9]\d{0,6})$/.test(total || '') || Number(total) > 1000000) {
-      return telegramReply(chat, 'Enter a whole-number stock total between 0 and 1,000,000.', back);
-    }
-    const { product, variation } = await sellerApi.variation(sku);
-    const listing = variation.businessClients?.find(entry => entry.code === c.businessClient);
-    if (!orderIdPattern.test(variation.id) || listing?.qc?.status !== 'APPROVED') {
-      return telegramReply(chat, 'This variant is not approved in the configured market.', back);
-    }
-    const current = await readGlobalStock({ id: variation.id, sku }, sellerApi);
-    if (current === undefined) return telegramReply(chat, 'Could not verify current global stock.', back);
-    if (current === Number(total)) return telegramReply(chat, shop.name + ' already shows ' + total + ' units.', back);
-    const token = randomUUID();
-    sellerStockDrafts.set(user, { token, shopId: shop.id, sku, id: variation.id, current, target: Number(total), expires: Date.now() + 120000 });
-    const photo = catalogPhoto(product, variation);
-    if (photo) await telegram('sendPhoto', { chat_id: chat, photo, caption: sku }).catch(() => {});
-    return telegramReply(chat, shop.name + '\n' + [product.name, variation.variation, sku].filter(Boolean).join(' · ') +
-      '\nGlobal stock: ' + current + ' → ' + total, [
-      orderButton('Confirm stock update', 'seller:confirmStock:' + token), ...back
-    ]);
-  }
-  if (operation === 'confirmStock') {
-    const draft = sellerStockDrafts.get(user);
-    if (!draft || draft.token !== key || draft.shopId !== shop.id || draft.expires <= Date.now()) {
-      return telegramReply(chat, 'Stock confirmation expired. Start again.', back);
-    }
-    sellerStockDrafts.delete(user);
-    const { variation } = await sellerApi.variation(draft.sku);
-    const listing = variation.businessClients?.find(entry => entry.code === c.businessClient);
-    if (variation.id !== draft.id || listing?.qc?.status !== 'APPROVED') throw new Error('Listing changed');
-    const current = await readGlobalStock(draft, sellerApi);
-    if (current !== draft.current) return telegramReply(chat, 'Current stock changed or could not be verified. Start again to review it.', back);
-    const id = await sellerApi.feed('stock', { id: draft.id, sellerSku: draft.sku, stock: draft.target });
-    if (!orderIdPattern.test(id)) throw new Error('Unexpected feed ID');
-    store.set('sellerFeed:' + id, { shopId: shop.id, user, variant: { id: draft.id, sku: draft.sku }, target: draft.target });
-    return telegramReply(chat, shop.name + '\nStock update submitted.', [
-      orderButton('Check stock update', 'seller:stockStatus:' + id), ...back
-    ]);
-  }
-  if (operation === 'stockStatus') {
-    const update = store.get('sellerFeed:' + key);
-    const feed = await sellerApi.feedStatus(key);
-    const current = feed.status === 'COMPLETED' && !Number(feed.failed) ? await readGlobalStock(update.variant, sellerApi) : undefined;
-    return telegramReply(chat, shop.name + '\nUpdate status: ' + (Number(feed.failed) ? 'Failed or partially failed' : feed.status || 'Unknown') +
-      (current === undefined ? '' : '\nGlobal stock: ' + current + ' · requested ' + update.target), [
-      orderButton('Refresh status', 'seller:stockStatus:' + key), ...back
-    ]);
-  }
-  const scopedButton = (label, nextAction) => {
-    if (nextAction.startsWith('order:')) return orderButton(label, 'seller:item:' + (selection.root || key));
-    const token = randomUUID();
-    sellerOrderLinks.set(token, { ...selection, root: selection.root || key, nextAction });
-    while (sellerOrderLinks.size > 1000) sellerOrderLinks.delete(sellerOrderLinks.keys().next().value);
-    return orderButton(label, 'seller:fulfill:' + token);
-  };
-  if (operation === 'fulfill') {
-    if (!selection.nextAction) return telegramReply(chat, 'Open the order again.');
-    const trackingCode = args[0];
-    if (selection.nextAction.startsWith('tracking:') && !trackingCode) return;
-    return handleFulfillment(chat, selection.nextAction, trackingCode, {
-      api: sellerApi, shopId: shop.id, orderId: selection.orderId, button: scopedButton,
-      refresh: () => sellerDashboard(user, chat, 'seller:item:' + (selection.root || key)),
-      tracking: id => '/shop_tracking ' + scopedButton('Tracking', 'tracking:' + id)[0].callback_data.split(':').at(-1) + ' CODE'
-    });
-  }
-  if (selection) {
-    const { items } = await sellerApi.items(selection.orderId);
-    if (!Array.isArray(items) || items.some(item => item.shopId && item.shopId !== shop.id)) {
-      throw new Error('Order items could not be verified for this shop');
-    }
-    const lines = items.map(item => [
-      item.product?.name || 'Unnamed item', item.product?.variation, item.product?.sellerSku,
-      item.quantity == null ? null : 'Qty ' + item.quantity, item.status
-    ].filter(Boolean).join(' · '));
-    return telegramReply(chat, shop.name + '\nOrder ' + selection.number + '\n\n' +
-      (lines.join('\n') || 'No items returned.'), [
-        ...(role !== 'viewer' && pendingUnpacked(items).length ? [scopedButton('Choose drop-off centre', 'pack:' + selection.orderId)] : []),
-        ...(role !== 'viewer' && items.some(item => item.status === 'PENDING' && item.trackingNumber) ? [scopedButton('Mark Ready to Ship', 'ready:' + selection.orderId)] : []),
-        ...(role !== 'viewer' && items.some(item => item.status === 'READY_TO_SHIP' && item.trackingNumber) ? [scopedButton('Get shipping label', 'label:' + selection.orderId)] : []),
-        orderButton('Recent orders', 'seller:orders:' + shop.id), ...back
-      ]);
-  }
-  const end = Date.now();
-  const orders = [];
-  for await (const page of sellerApi.orders({ size: 10, sort: 'DESC',
-    createdAfter: apiDate(end - 7 * 86400000), createdBefore: apiDate(end) })) {
-    orders.push(...page.filter(order => order.shopId === shop.id && orderIdPattern.test(order.id)));
-    if (orders.length >= 10) break;
-  }
-  for (const [token, link] of sellerOrderLinks) {
-    if (link.expires <= end) sellerOrderLinks.delete(token);
-  }
-  const buttons = orders.slice(0, 10).map(order => {
-    const token = randomUUID();
-    const number = order.number || order.id;
-    sellerOrderLinks.set(token, { user, shopId: shop.id, orderId: order.id, number, expires: end + 300000 });
-    return orderButton('Order ' + number + ' · ' + (order.status || 'Unknown'), 'seller:item:' + token);
-  });
-  while (sellerOrderLinks.size > 1000) sellerOrderLinks.delete(sellerOrderLinks.keys().next().value);
-  return telegramReply(chat, shop.name + '\n\n' + (buttons.length ? 'Tap an order to see its items.' :
-    'No shop-verified orders found in the last seven days.'), [...buttons, ...back]);
-}
-
-async function pollTelegram() {
-  let offset;
-  while (!telegramStop.signal.aborted) {
-    try {
-      const updates = await telegram('getUpdates', { offset, timeout: 20, allowed_updates: ['message', 'callback_query'] });
-      for (const update of updates) {
-        if (telegramStop.signal.aborted) return;
-        offset = update.update_id + 1;
-        const callback = update.callback_query;
-        const message = callback?.message || update.message;
-        const user = String((callback?.from || message?.from)?.id);
-        if (message?.chat?.type !== 'private' || String(message.chat.id) !== user) continue;
-        const owner = user === telegramOwner;
-        const input = callback ? '' : message.text?.trim() || '';
-        if (owner && input === '/shop_id') {
-          if (!store.acceptMessage('telegram:' + update.update_id)) continue;
-          try {
-            const shops = new Map();
-            if (c.shopId) shops.set(c.shopId, 'Configured shop');
-            try {
-              for await (const page of api.pages('/shops', {}, 'shops')) {
-                for (const shop of page) {
-                  if (orderIdPattern.test(shop.id)) shops.set(shop.id, shop.name || 'Shop');
-                }
-              }
-            } catch { /* The owner credential may only have order access. */ }
-            if (!shops.size) {
-              const end = Date.now();
-              let checked = 0;
-              scan: for await (const page of api.orders({ size: 10, sort: 'DESC',
-                createdAfter: apiDate(end - 7 * 86400000), createdBefore: apiDate(end) })) {
-                for (const order of page) {
-                  if (checked++ >= 10) break scan;
-                  if (orderIdPattern.test(order.shopId)) shops.set(order.shopId, 'Shop from order ' + (order.number || order.id));
-                  else if (orderIdPattern.test(order.id)) {
-                    const result = await api.items(order.id).catch(() => null);
-                    for (const item of result?.items || []) {
-                      if (orderIdPattern.test(item.shopId)) shops.set(item.shopId, 'Shop from order ' + (order.number || order.id));
-                    }
-                  }
-                }
-              }
-            }
-            await telegramReply(message.chat.id, shops.size
-              ? [...shops].map(([id, name]) => name + ' — ' + id).join('\n')
-              : 'No shop ID was available from Jumia shops or recent orders.');
-          } catch {
-            await telegramReply(message.chat.id, 'Could not retrieve shop IDs from Jumia. Check the connection and try again.');
-          }
-          continue;
-        }
-        const accountAlert = input.match(/^\/(whatsapp|verify_whatsapp)(?:\s+([0-9]+|off))?$/);
-        if (accountAlert) {
-          if (!store.acceptMessage('telegram:' + update.update_id)) continue;
-          try {
-            await configureAccountAlerts(user, message.chat.id,
-              accountAlert[1] === 'verify_whatsapp' ? 'alertVerify' : accountAlert[2] ? 'alertSet' : 'alerts',
-              accountAlert[2]);
-          } catch { await telegramReply(message.chat.id, 'Could not link WhatsApp. Check the connection and try again.'); }
-          continue;
-        }
-        const shopChoice = input.match(/^\/myshops\s+([a-f0-9]{16})(?:\s+([1-9]\d?))?$/);
-        if (/^\/credentials(?:\s|$)/.test(input)) {
-          const remove = () => telegram('deleteMessage', { chat_id: message.chat.id, message_id: message.message_id });
-          if (!onboarding) {
-            const removed = await remove().catch(() => false);
-            await telegramReply(message.chat.id, removed ? 'Seller signup is not configured on this server.' : 'Delete your credential message manually.');
-            continue;
-          }
-          const fields = input.split(/\s+/);
-          let removed = false;
-          try {
-            const result = await onboarding.submit(user, fields.length === 3 ? fields[1] : undefined, fields[2], async () => {
-              removed = await remove() === true;
-              return removed;
-            });
-            await telegramReply(message.chat.id, result);
-          } catch {
-            await telegramReply(message.chat.id, removed ? 'Could not verify the Jumia connection. Check your credentials and send /connect again.' :
-              'I could not delete your credential message. Delete it manually and request a new refresh token before trying again.');
-          }
-          continue;
-        }
-        const newSellerStart = !owner && /^\/start(?:\s|$)/.test(input) &&
-          !(store.get('sellerMembership:' + user) || []).length &&
-          !(c.shopId && (store.get('staff:' + c.shopId) || []).some(entry => entry.id === user));
-        if (input === '/connect' || shopChoice || newSellerStart) {
-          if (!onboarding) {
-            await telegramReply(message.chat.id, owner
-              ? 'Seller signup needs JUMIA_SHOP_ID set to your existing shop ID on the server.'
-              : 'Seller signup is temporarily unavailable. Ask the bot owner to enable it.');
-            continue;
-          }
-          if (!store.acceptMessage('telegram:' + update.update_id)) continue;
-          try {
-            if (shopChoice) await telegramReply(message.chat.id, onboarding.choose(user, shopChoice[1], shopChoice[2] && Number(shopChoice[2])));
-            else {
-              onboarding.begin(user);
-              await telegramReply(message.chat.id, 'In this private chat, send /credentials CLIENT_ID REFRESH_TOKEN. I will delete the message before verifying it. Telegram receives the message first. Setup expires in 10 minutes.');
-            }
-          } catch { await telegramReply(message.chat.id, 'Could not start onboarding. Try again shortly.'); }
-          continue;
-        }
-        const stockInput = input.match(/^\/shop_stock\s+([a-f0-9-]{36})\s+(\S+)\s+(\d+)$/i);
-        const shopTracking = input.match(/^\/shop_tracking\s+([a-f0-9-]{36})\s+([A-Za-z0-9._-]{1,100})$/);
-        const shopStaff = input.match(/^\/shop_staff\s+([a-f0-9-]{36})\s+([1-9]\d{0,15})\s+(viewer|packing|off)$/);
-        const alertInput = input.match(/^\/shop_(alert|verify)\s+([a-f0-9-]{36})\s+([0-9]+|off)$/);
-        const sellerAction = alertInput ? 'seller:' + (alertInput[1] === 'alert' ? 'alertSet' : 'alertVerify') + ':' + alertInput[2] : shopStaff ? 'seller:staff:' + shopStaff[1] : shopTracking ? 'seller:fulfill:' + shopTracking[1] : callback?.data || (stockInput ? 'seller:stageStock:' + stockInput[1] : '');
-        if (onboarding && (input === '/shops' || (!owner && (input === '/start' || input === '/menu' || sellerAction === 'home:menu') && (store.get('sellerMembership:' + user) || []).length) || sellerAction.startsWith('seller:'))) {
-          if (!store.acceptMessage('telegram:' + update.update_id)) continue;
-          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          try { await sellerDashboard(user, message.chat.id, sellerAction, alertInput ? [alertInput[3]] : shopStaff ? shopStaff.slice(2) : shopTracking ? [shopTracking[2]] : stockInput?.slice(2)); }
-          catch { await telegramReply(message.chat.id, 'Could not load this shop from Jumia. Check the connection and try again.'); }
-          continue;
-        }
-        const role = c.shopId && (store.get('staff:' + c.shopId) || []).find(entry => entry.id === user)?.role;
-        if (!owner && !['viewer', 'packing'].includes(role)) continue;
-        if (!owner) {
-          const action = callback?.data || '';
-          const text = callback ? '' : message.text?.trim() || '';
-          if (text === '/start' || action === 'home:menu') {
-            if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-            await telegramReply(message.chat.id, 'Jumia staff dashboard · ' + role,
-              [orderButton('Pending orders', 'orders:pending'), orderButton('Ready to ship', 'orders:ready')]);
-            continue;
-          }
-          const read = /^(order:|orders:(pending$|ready$|search$|page:))/.test(action) || /^\/(pending|find_order)(?:\s|$)/.test(text);
-          const pack = role === 'packing' && (/^(pack|ready|label|toggleItem|chooseProvider|provider|package|submitPack|submitReady):/.test(action) || /^\/tracking\s/.test(text));
-          if (!read && !pack) {
-            if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-            await telegramReply(message.chat.id, 'Your staff role cannot use this action.');
-            continue;
-          }
-        }
-        if (!store.acceptMessage('telegram:' + update.update_id)) continue;
-        const action = callback?.data || '';
-        const watch = !callback && message.text?.trim().match(/^\/watch_stock\s+(\S+)\s+(\S+)$/);
-        if (watch) {
-          try { await watchStock(message.chat.id, watch[1], watch[2]); }
-          catch { await telegramReply(message.chat.id, 'Could not configure the stock alert. Check the exact SKU.'); }
-          continue;
-        }
-        const admin = !callback && message.text?.trim().match(/^\/staff(?:\s+(add|remove)\s+([1-9]\d{0,15})(?:\s+(viewer|packing))?)?$/);
-        if (owner && (admin || action === 'home:setup' || message.text?.trim() === '/setup')) {
-          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          const staff = store.get('staff:' + c.shopId) || [];
-          if (admin?.[1]) {
-            const [, operation, id, role] = admin;
-            if (!c.shopId || id === telegramOwner || (operation === 'add') !== Boolean(role)) {
-              await telegramReply(message.chat.id, 'Set JUMIA_SHOP_ID and use /staff add TELEGRAM_ID viewer|packing or /staff remove TELEGRAM_ID.');
-              continue;
-            }
-            const next = staff.filter(entry => entry.id !== id);
-            if (operation === 'add') next.push({ id, role });
-            store.set('staff:' + c.shopId, next);
-            fulfillmentSessions.delete(id);
-            await telegramReply(message.chat.id, operation === 'add' ? 'Staff role saved: ' + role : 'Staff access removed.');
-          } else {
-            await telegramReply(message.chat.id, 'Seller setup · ' + c.country + '\nShop: ' + (c.shopId || 'Set JUMIA_SHOP_ID to enable staff') +
-              '\nJumia: ' + (monitor.health.lastSuccess && !monitor.health.lastError ? 'Connected' : 'Check connection') +
-              '\nWhatsApp: ' + (wa.online ? 'Connected' : 'Offline') +
-              '\n\n/staff add TELEGRAM_ID viewer\n/staff add TELEGRAM_ID packing\n/staff remove TELEGRAM_ID\n\n' +
-              (staff.map(entry => entry.id + ' · ' + entry.role).join('\n') || 'No staff assigned.'));
-          }
-          continue;
-        }
-        if (['home:activity', 'home:attention'].includes(action)) {
-          await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          if (action === 'home:attention') await showNeedsAttention(message.chat.id);
-          else await showActivity(message.chat.id);
-          continue;
-        }
-        const orderSearch = !callback && message.text?.trim().match(/^\/find_order\s+([a-z0-9-]{1,36})$/i);
-        const orderPage = action.match(/^orders:page:(PENDING|READY_TO_SHIP):(\d{1,5})$/);
-        if (['home:health', 'home:menu'].includes(action) || (!callback && /^\/(start|menu)(?:@\w+)?(?:\s|$)/.test(message.text?.trim() || ''))) {
-          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          stockFlow = undefined;
-          fulfillmentSessions.delete(String(message.chat.id));
-          const health = monitor.health;
-          const lastCheck = health.lastSuccess
-            ? new Intl.DateTimeFormat('en-NG', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Lagos' }).format(new Date(health.lastSuccess))
-            : 'Waiting for first successful check';
-          const status = '🩺 Connection status\n\nJumia: ' + (health.lastError ? 'Check failed' : health.lastSuccess ? 'Last check succeeded' : 'Waiting') +
-            '\nLast successful check: ' + lastCheck + '\nWhatsApp: ' + (wa.online ? 'Connected' : 'Offline');
-          await telegramReply(message.chat.id, action === 'home:health' ? status : homeText, startMenu);
-          continue;
-        }
-        if (action.startsWith('feed:') || (!callback && message.text?.trim() === '/feed')) {
-          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          const id = callback && action !== 'feed:latest' ? action.slice(5) : store.get('telegramLatestFeed') || store.get('pendingFeeds')?.at(-1)?.id;
-          try { await showFeedStatus(message.chat.id, id); }
-          catch { await telegramReply(message.chat.id, 'Could not check Jumia right now. Try again shortly.', id && orderIdPattern.test(id) ? feedButtons(id) : startMenu); }
-          continue;
-        }
-        const tracking = !callback && message.text?.trim().match(/^\/tracking\s+(.+)$/);
-        if (/^(pack|ready|label|toggleItem|chooseProvider|provider|package|submitPack|submitReady):/.test(action) || tracking) {
-          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          const fulfillment = fulfillmentSessions.get(String(message.chat.id));
-          const order = fulfillment?.order || action.split(':')[1];
-          try { await handleFulfillment(message.chat.id, tracking ? 'tracking:' + fulfillment?.id : action, tracking?.[1]); }
-          catch (error) {
-            await telegramReply(message.chat.id, 'Fulfillment step failed: ' + String(error.message).slice(0, 300) + '\nRefresh the order to check its current state before retrying.',
-              orderIdPattern.test(order) ? [orderButton('Refresh order', 'order:' + order)] : startMenu);
-          }
-          continue;
-        }
-        if (orderSearch || orderPage || action === 'orders:search' || action === 'orders:resume' || action === 'orders:ready' || callback?.data === 'orders:pending' || callback?.data?.startsWith('order:') || (!callback && message.text?.trim() === '/pending')) {
-          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          try {
-            if (action === 'orders:search') await telegramReply(message.chat.id, 'Send /find_order followed by the order number. Example: /find_order 123456789');
-            else if (orderSearch) await pendingOrders(message.chat.id, 'ALL', 0, orderSearch[1]);
-            else if (orderPage) await pendingOrders(message.chat.id, orderPage[1], Number(orderPage[2]));
-            else if (callback?.data?.startsWith('order:')) await showPendingOrder(message.chat.id, callback.data.slice(6));
-            else if (action === 'orders:resume') {
-              await resumeFulfillment(message.chat.id);
-            }
-            else await pendingOrders(message.chat.id, action === 'orders:ready' ? 'READY_TO_SHIP' : 'PENDING');
-          } catch (error) {
-            await telegramReply(message.chat.id, 'Could not load orders: ' + String(error.message).slice(0, 500), startMenu);
-          }
-          continue;
-        }
-        if (callback || message.text?.trim() === '/update_stock' || (stockFlow && !message.text?.trim().startsWith('/'))) {
-          if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
-          try { await handleStock(message, callback?.data); }
-          catch (error) { await telegramReply(message.chat.id, 'Stock workflow failed: ' + String(error.message).slice(0, 500)); }
-          continue;
-        }
-        const match = message.text?.trim().match(/^\/([a-z]+)(?:@\w+)?(?:\s+([\s\S]*))?$/);
-        if (!match) continue;
-        const command = match[1] === 'start' ? 'help' : match[1];
-        let reply;
-        try {
-          reply = await commands.handle('telegram:' + telegramOwner, '!j ' + command + ' ' + (match[2] || ''));
-        } catch (error) {
-          reply = 'Command failed: ' + String(error.message).slice(0, 1000);
-        }
-        const feedId = rememberTelegramFeed(reply);
-        if (feedId) {
-          await telegramReply(message.chat.id, 'Update sent to Jumia. Tap Check status to see when it’s applied.', feedButtons(feedId));
-          continue;
-        }
-        if (reply) await telegramReply(message.chat.id, reply.replace('Jumia WhatsApp controls', 'Jumia Telegram controls').replaceAll('!j ', '/'), command === 'help' ? startMenu : undefined);
-      }
-    } catch (error) {
-      if (telegramStop.signal.aborted) return;
-      console.error('Telegram polling or reply failed; retrying', networkFailureCode(error));
-      await delay(5000, undefined, { signal: telegramStop.signal }).catch(() => {});
-    }
-  }
-}
-
-function jumiaPhoto(value) {
-  if (typeof value !== 'string') return undefined;
-  try {
-    const url = new URL(value);
-    if (url.protocol === 'https:' && !url.username && !url.password && !url.port &&
-        /^(?:[a-z]{2}\.jumia\.is|vendorcenter\.jumia\.com)$/i.test(url.hostname)) return url.href;
-  } catch { /* Missing or malformed listing photo. */ }
-}
-
-function catalogPhoto(product, variant) {
-  for (const entry of [variant, product]) {
-    const images = Array.isArray(entry?.images) ? entry.images : [];
-    for (const image of [...images.filter(image => image?.primary), ...images]) {
-      const url = jumiaPhoto(image?.url);
-      if (url) return url;
-    }
-  }
-}
-
-function money(amount) {
-  return amount?.currency && amount.value != null ? amount.currency + ' ' + amount.value : 'Not provided';
-}
-
-function itemMoney(item) {
-  const local = item.paidPriceLocal;
-  const amount = local ?? item.paidPrice;
-  if (typeof amount === 'number' && Number.isFinite(amount)) {
-    const currency = local != null ? item.country?.currencyCode : undefined;
-    return (currency || 'Currency not provided') + ' ' + amount;
-  }
-  return money(amount);
-}
-
-async function sendWhatsAppNotice(text) {
-  const orderId = text.match(/^Order ID: ([a-f0-9-]{36})$/im)?.[1];
-  const jid = store.get('sellerAlert:account:' + telegramOwner)?.jid || c.ownerPhone + '@s.whatsapp.net';
-  if (store.get('legacyAlertsDisabled')) return;
-  if (!orderId) return wa.send(text, jid);
-  let items;
-  try { ({ items } = await api.items(orderId)); }
-  catch { throw new Error('Jumia order item lookup failed'); }
-  if (!Array.isArray(items) || !items.length) throw new Error('Jumia returned no order items');
-  const lines = [];
-  const photos = new Map();
-  let shopNames = store.get('ownerShopNames') || {};
-  if (!shopNames.checkedAt || Date.now() - shopNames.checkedAt > 900000) {
-    try {
-      const names = {};
-      for await (const page of api.pages('/shops', {}, 'shops')) {
-        for (const shop of page) if (orderIdPattern.test(shop.id)) names[shop.id.toLowerCase()] = shop.name || shop.id;
-      }
-      shopNames = { names, checkedAt: Date.now() };
-      store.set('ownerShopNames', shopNames);
-    } catch { /* Keep order delivery available while shop names are unavailable. */ }
-  }
-  for (const item of items) {
-    const shopName = shopNames.names?.[item.shopId?.toLowerCase()] || item.shopId || 'Shop unavailable';
-    const sku = item.product?.sellerSku;
-    let variant = item.product?.variation;
-    let photo = jumiaPhoto(item.product?.imageUrl);
-    if ((!photo || typeof variant !== 'string') && sku) {
-      try {
-        const listing = await api.variation(sku);
-        photo ||= catalogPhoto(listing.product, listing.variation);
-        variant ??= listing.variation.variation;
-      } catch { /* Some historical SKUs are unavailable. */ }
-    }
-    if (photo) photos.set(sku || photo, { photo, caption: [shopName, item.product?.name, variant, sku].filter(Boolean).join(' · ').slice(0, 500) });
-    lines.push([
-      'Shop: ' + shopName,
-      item.product?.name || 'Product name not provided',
-      'Variant: ' + (typeof variant === 'string' && variant.trim() ? variant.trim() : 'Not provided'),
-      'Seller SKU: ' + (sku || 'Not provided'),
-      'Quantity: ' + (item.quantity ?? 1),
-      'Paid price: ' + itemMoney(item)
-    ].join('\n'));
-  }
-  try { await wa.send(text + '\n\n' + lines.join('\n\n'), jid); }
-  catch { throw new Error('WhatsApp message send failed'); }
-  if (photos.size) {
-    const queued = store.get('whatsappPhotoQueue') || [];
-    store.set('whatsappPhotoQueue', [...queued, ...[...photos.values()].map(photo => ({ ...photo, jid, attempts: 0 }))]);
-  }
-}
-
-let commands;
-const wa = new WhatsApp(c, store, (owner, text) => telegramEnabled ? null : commands.handle(owner, text));
-const monitor = new Monitor(api, store, c, sendWhatsAppNotice);
-commands = new Commands(api, store, c, monitor);
-async function deliverTelegramNotices() {
-  const notices = store.db.prepare("SELECT id, text FROM outbox WHERE text LIKE 'Jumia feed %' ORDER BY id LIMIT 20").all();
-  for (const notice of notices) {
-    const id = notice.text.match(/^Jumia feed ([a-f0-9-]{36}):/i)?.[1];
-    if (!id || !orderIdPattern.test(id)) continue;
-    const text = notice.text.split('\nUse !j feed ')[0];
-    const readback = /^Jumia feed [^:]+: COMPLETED\n/.test(text) ? await stockReadback(id) : '';
-    recordFeedActivity(id, /^Jumia feed [^:]+: COMPLETED\n/.test(text) ? 'Completed' : 'Failed');
-    await telegramReply(telegramOwner, text + readback, feedButtons(id));
-    store.ack(notice.id);
-  }
-}
-
-async function deliverOrderPhotos() {
-  const queued = store.get('whatsappPhotoQueue') || [];
-  for (let index = 0; index < Math.min(queued.length, 10); index++) {
+            console.error('Connect…8799 tokens truncated…; index < Math.min(queued.length, 10); index++) {
     const photo = queued[index];
     let retry;
     try {
@@ -1333,6 +831,7 @@ async function tick() {
     if (telegramEnabled) {
       await scanSellerAlerts();
       await scanStockWatches();
+      await sellerTools.tick().catch(() => console.error('Seller tools background check deferred'));
     }
   })();
   await running;

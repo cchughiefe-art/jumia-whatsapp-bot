@@ -11,6 +11,7 @@ import { Jumia, apiDate } from '../src/jumia.js';
 import { Commands } from '../src/commands.js';
 import { Monitor } from '../src/monitor.js';
 import { createOnboarding } from '../src/onboarding.js';
+import { SellerTools } from '../src/seller-tools.js';
 
 const shopA = '11111111-1111-1111-1111-111111111111';
 const shopB = '22222222-2222-2222-2222-222222222222';
@@ -57,7 +58,7 @@ function harness(t, realLimiter = false) {
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
   }
   context = vm.createContext({
-    Store, Jumia: Client, Commands, Monitor, createOnboarding, randomUUID, randomInt, createHash,
+    Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
     resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
     fetch: fetcher, delay: async () => {}, WhatsApp: WA,
     console: { error: (...args) => logs.push(args), log: () => {} },

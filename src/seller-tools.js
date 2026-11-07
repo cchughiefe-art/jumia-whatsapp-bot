@@ -1,0 +1,563 @@
+import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { arrangeLabels } from './label-layouts.js';
+import { apiDate } from './jumia.js';
+
+const digest = text => createHash('sha256').update(text).digest('hex');
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const token = () => randomBytes(12).toString('hex');
+const row = (text, action) => [{ text, callback_data: 'tools:' + action }];
+const home = row('Seller tools', 'home');
+const community = { name: 'Community', shops: 50, staff: 20, days: 0, price: 0 };
+
+export class SellerTools {
+  constructor(deps) {
+    Object.assign(this, deps); this.flows = new Map(); this.links = new Map(); this.nextCheck = 0; this.feedOffset = 0;
+    if (!this.store.get('serviceBillingMigrated')) {
+      this.store.transaction(() => {
+        for (const { k } of this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerMembership:%'").all()) {
+          const user = k.slice('sellerMembership:'.length);
+          if (!this.store.get('subscription:' + user)) this.store.set('subscription:' + user, { name: 'Community', startedAt: Date.now(), expires: null });
+        }
+        this.store.set('serviceBillingMigrated', true);
+      });
+    }
+  }
+  link(user, kind, value) {
+    for (const [id, entry] of this.links) if (entry.expires <= Date.now()) this.links.delete(id);
+    while (this.links.size >= 2000) this.links.delete(this.links.keys().next().value);
+    const id = token(); this.links.set(id, { user, kind, value, expires: Date.now() + 600000 });
+    return id;
+  }
+  choice(user, kind, value, label) { return row(label.slice(0, 60), kind + ':' + this.link(user, kind, value)); }
+  record(user, shopId, action, detail = '') {
+    const entries = this.store.get('serviceActivity') || [];
+    this.store.set('serviceActivity', [{ at: Date.now(), user, shopId, action, detail: String(detail).slice(0, 200) }, ...entries].slice(0, 500));
+  }
+  plan(user) {
+    const plans = this.store.get('servicePlans') || {};
+    let subscription = this.store.get('subscription:' + user);
+    if (!subscription) {
+      const name = user === this.owner ? 'Community' : this.store.get('defaultServicePlan') || 'Community';
+      const selected = plans[name] || community;
+      subscription = { name: selected.name, startedAt: Date.now(), expires: selected.days ? Date.now() + selected.days * 86400000 : null };
+      this.store.set('subscription:' + user, subscription);
+    }
+    return { ...community, ...(plans[subscription.name] || {}), ...subscription };
+  }
+  writeError(user) {
+    if (user === this.owner) return;
+    const plan = this.plan(user);
+    if (plan.expires && plan.expires <= Date.now()) return 'Your subscription has expired. Open Plans to request renewal.';
+  }
+  canConnect(user, shopId) {
+    const error = this.writeError(user); if (error) return error;
+    const keys = this.store.get('sellerMembership:' + user) || [];
+    const owned = keys.map(key => this.store.get(key)).filter(shop => shop?.owner === user);
+    if (!owned.some(shop => shop.id === shopId) && owned.length >= this.plan(user).shops) return 'Your plan has reached its shop limit. Open Plans to request more shops.';
+  }
+  staffError(owner, shop, id) {
+    const error = this.writeError(owner); if (error) return error;
+    if (!shop.staff?.[id] && Object.keys(shop.staff || {}).length >= this.plan(owner).staff) return 'This shop has reached its staff limit.';
+  }
+  async shops(user) {
+    let shops = (this.store.get('sellerMembership:' + user) || []).map(key => this.store.get(key))
+      .filter(shop => shop && (shop.owner === user || ['viewer', 'packing'].includes(shop.staff?.[user])));
+    if (user === this.owner) {
+      let cache = this.store.get('ownerShopNames');
+      if (!cache?.checkedAt || Date.now() - cache.checkedAt > 900000) {
+        try {
+          const names = {};
+          for await (const page of this.ownerApi.pages('/shops', {}, 'shops')) {
+            for (const shop of page) if (uuid.test(shop.id)) names[shop.id.toLowerCase()] = String(shop.name || shop.id);
+          }
+          cache = { names, checkedAt: Date.now() }; this.store.set('ownerShopNames', cache);
+        } catch { /* Cached owner shops remain usable during an outage. */ }
+      }
+      const names = { ...(cache?.names || {}) };
+      if (this.config.shopId) names[this.config.shopId] ||= 'Main shop';
+      for (const [id, name] of Object.entries(names)) {
+        if (shops.some(shop => shop.id === id)) continue;
+        const saved = this.store.get('sellerShop:' + id);
+        if (saved && saved.owner !== user) continue;
+        const shop = saved || { id, name, owner: user, legacy: true };
+        this.store.transaction(() => {
+          this.store.set('sellerShop:' + id, shop);
+          this.store.set('sellerMembership:' + user, [...new Set([...(this.store.get('sellerMembership:' + user) || []), 'sellerShop:' + id])]);
+        });
+        shops.push(shop);
+      }
+    }
+    return shops;
+  }
+  async menu(user, chat) {
+    this.flows.delete(user);
+    const shops = await this.shops(user);
+    const name = shops.length ? shops.length + ' connected shop' + (shops.length === 1 ? '' : 's') : 'Connect your first Jumia shop';
+    return this.reply(chat, 'Seller tools\n' + name, [
+      row('Connect Jumia / add another shop', 'connect'), row('Find a product', 'search'), row('Orders and packing', 'orders'),
+      row('WhatsApp alerts for all my shops', 'whatsapp'), row('Daily summary and reminders', 'schedule'),
+      row('Shipping label sheet', 'labels'), row('Connection recovery', 'health'), row('Staff access', 'staff'), row('Saved drop-off centre', 'dropoff'),
+      row('Action history', 'history'), row('Plans and subscriptions', 'plans'), row('Support', 'support'),
+      row('Disconnect a shop', 'disconnect'), row('Try the demo', 'demo'),
+      ...(user === this.owner ? [row('Admin overview', 'admin')] : [])
+    ]);
+  }
+  async pickShop(user, chat, kind, ownedOnly = false) {
+    const shops = (await this.shops(user)).filter(shop => !ownedOnly || shop.owner === user);
+    if (!shops.length) return this.reply(chat, 'No eligible shops connected. Tap Connect Jumia.', [row('Connect Jumia', 'connect'), home]);
+    if (shops.length === 1) return this.openShop(user, chat, kind, shops[0]);
+    return this.reply(chat, 'Choose a shop', [...shops.map(shop => this.choice(user, kind, shop.id, shop.name)), home]);
+  }
+  async openShop(user, chat, kind, shop) {
+    if (kind === 'orders') return this.dashboard(user, chat, 'seller:orders:' + shop.id);
+    if (kind === 'search') {
+      this.flows.set(user, { kind: 'search', shopId: shop.id, expires: Date.now() + 600000 });
+      return this.reply(chat, shop.name + '\nSend a product name or seller SKU.', [home]);
+    }
+    if (kind === 'dropoff') {
+      const saved = this.store.get('dropoff:' + shop.id);
+      return this.reply(chat, shop.name + '\n' + (saved ? 'Preferred centre ' + saved.name : 'No saved centre. Choose one when packing an order.'), [
+        ...(saved ? [this.choice(user, 'clearDropoff', shop.id, 'Forget this centre')] : []), home
+      ]);
+    }
+    if (kind === 'staff') {
+      const rows = Object.entries(shop.staff || {}).map(([id, role]) => this.choice(user, 'removeStaff', { shopId: shop.id, id }, 'Remove ' + id + ' · ' + role));
+      return this.reply(chat, shop.name + '\nChoose the staff role to invite. Invitations expire in 15 minutes.', [
+        this.choice(user, 'invite', { shopId: shop.id, role: 'viewer' }, 'Invite a viewer'),
+        this.choice(user, 'invite', { shopId: shop.id, role: 'packing' }, 'Invite packing staff'), ...rows, home
+      ]);
+    }
+    if (kind === 'disconnect') {
+      if (shop.legacy) return this.reply(chat, 'This is the server owner connection. Its API credentials are managed in the server settings.', [home]);
+      return this.reply(chat, 'Disconnect ' + shop.name + '? Its staff access, reminders and WhatsApp alerts will stop.', [
+        this.choice(user, 'confirmDisconnect', shop.id, 'Confirm disconnect'), home
+      ]);
+    }
+  }
+  async search(user, chat, flow, text) {
+    const shop = (await this.shops(user)).find(entry => entry.id === flow.shopId);
+    if (!shop) throw new Error('This shop is no longer connected.');
+    const api = this.getApi(shop);
+    const words = text.toLowerCase().trim().split(/\s+/);
+    if (text.length < 2 || text.length > 100) return this.reply(chat, 'Enter 2–100 characters from the name or SKU.', [home]);
+    const matches = []; let pages = 0;
+    for await (const page of api.products({ shopId: shop.id })) {
+      for (const product of page) for (const variant of product.variations || []) {
+        const label = [product.name, variant.variation, variant.sellerSku].filter(Boolean).join(' · ');
+        if (uuid.test(variant.id) && variant.sellerSku && words.every(word => label.toLowerCase().includes(word))) {
+          matches.push({ shopId: shop.id, id: variant.id, sku: variant.sellerSku, label, photo: this.photo(product, variant) });
+        }
+      }
+      if (matches.length >= 10 || ++pages >= 10) break;
+    }
+    this.flows.delete(user);
+    return this.reply(chat, matches.length ? 'Choose the product. Refine your search if it is not listed.' : 'No matches in the searched catalog pages. Try an exact SKU.', [
+      ...matches.slice(0, 10).map(match => this.choice(user, 'product', match, match.label)), row('Search again', 'search'), home
+    ]);
+  }
+  async product(user, chat, value) {
+    const shop = (await this.shops(user)).find(entry => entry.id === value.shopId);
+    if (!shop) throw new Error('Shop access has changed.');
+    const current = await this.stock(value, this.getApi(shop));
+    if (value.photo) await this.telegram('sendPhoto', { chat_id: chat, photo: value.photo, caption: value.label.slice(0, 700) }).catch(() => {});
+    return this.reply(chat, shop.name + '\n' + value.label + '\nCurrent stock ' + (current ?? 'unavailable'), [
+      ...(shop.owner === user ? [this.choice(user, 'quantity', value, 'Change stock')] : []), row('Search again', 'search'), home
+    ]);
+  }
+  async stockConfirm(user, chat, draft) {
+    const shop = (await this.shops(user)).find(entry => entry.id === draft.shopId && entry.owner === user);
+    if (!shop || this.writeError(user)) throw new Error(this.writeError(user) || 'Shop access changed.');
+    if (draft.used) return this.reply(chat, 'This confirmation was already used. Check the latest update.', [home]);
+    draft.used = true;
+    const api = this.getApi(shop);
+    const { variation } = await api.variation(draft.sku);
+    if (variation.id !== draft.id || variation.businessClients?.find(entry => entry.code === this.config.businessClient)?.qc?.status !== 'APPROVED') throw new Error('The listing identity or approval changed. Search again.');
+    const current = await this.stock(draft, api);
+    if (current === undefined || current !== draft.current) return this.reply(chat, 'Stock changed or could not be verified. Search again to review it.', [row('Search products', 'search'), home]);
+    if (this.store.get('sellerShop:' + shop.id)?.owner !== user || this.writeError(user)) throw new Error('Shop access or subscription changed.');
+    const id = await api.feed('stock', { id: draft.id, sellerSku: draft.sku, stock: draft.target });
+    if (!uuid.test(id)) throw new Error('Jumia returned an unexpected feed reference. Check Vendor Center before retrying.');
+    this.store.set('toolFeed:' + id, { createdAt: Date.now(), user, shopId: shop.id, variant: { id: draft.id, sku: draft.sku }, target: draft.target });
+    this.record(user, shop.id, 'Stock submitted', draft.sku + ' → ' + draft.target);
+    return this.reply(chat, shop.name + '\nStock submitted. Jumia is processing the update.', [row('Check update', 'feed:' + id), home]);
+  }
+  async feed(user, chat, id) {
+    const update = this.store.get('toolFeed:' + id);
+    const shop = (await this.shops(user)).find(entry => entry.id === update?.shopId && entry.owner === user);
+    if (!update || update.user !== user || !shop) throw new Error('This update is not available to your account.');
+    const api = this.getApi(shop); const result = await api.feedStatus(id);
+    const current = result.status === 'COMPLETED' && !Number(result.failed) ? await this.stock(update.variant, api) : undefined;
+    return this.reply(chat, shop.name + '\nUpdate ' + (Number(result.failed) ? 'failed or partly failed' : result.status || 'pending') +
+      (current === undefined ? '' : '\nCurrent stock ' + current + ' · requested ' + update.target), [row('Refresh update', 'feed:' + id), home]);
+  }
+  async offerLabel(chat, label) {
+    const user = String(chat), now = Date.now();
+    const labels = (this.store.get('labelSheet:' + user) || []).filter(entry => entry.expires > now && entry.number !== label.trackingNumber);
+    const total = labels.reduce((n, entry) => n + entry.pdf.length, 0) + label.label.length;
+    if (label.label.length > 24_000_000 || total > 32_000_000) return this.reply(chat, 'The original label was sent. Clear the label sheet before adding more.', [row('Label sheet', 'labels'), home]);
+    const id = token(); labels.push({ id, pdf: label.label, number: label.trackingNumber, expires: now + 1800000, selected: false });
+    this.store.set('labelSheet:' + user, labels.slice(-10));
+    return this.reply(chat, 'Print options for ' + label.trackingNumber, [row('Centred on A4', 'labelCenter:' + id), row('Add to A4 label sheet', 'labelAdd:' + id), home]);
+  }
+  async sendPdf(chat, bytes, name) {
+    const body = new FormData(); body.set('chat_id', String(chat));
+    body.set('document', new Blob([bytes], { type: 'application/pdf' }), name);
+    return this.telegram('sendDocument', body);
+  }
+  async labelAction(user, chat, action, id) {
+    const labels = (this.store.get('labelSheet:' + user) || []).filter(entry => entry.expires > Date.now());
+    this.store.set('labelSheet:' + user, labels);
+    if (action === 'labelClear') { this.store.remove('labelSheet:' + user); return this.reply(chat, 'Label sheet cleared.', [home]); }
+    if (action === 'labelBuild') {
+      const selected = labels.filter(entry => entry.selected);
+      if (!selected.length) return this.reply(chat, 'Download a shipping label and tap Add to A4 label sheet first.', [home]);
+      await this.sendPdf(chat, await arrangeLabels(selected.map(entry => entry.pdf), 'pair'), 'jumia-labels-a4.pdf');
+      return this.reply(chat, 'A4 label sheet sent. Print at 100% and check barcode readability.', [home]);
+    }
+    const label = labels.find(entry => entry.id === id);
+    if (action === 'labelCenter' || action === 'labelAdd') {
+      if (!label) throw new Error('This saved label expired. Download it again from the order.');
+      if (action === 'labelCenter') return this.sendPdf(chat, await arrangeLabels([label.pdf], 'center'), 'jumia-label-centred-a4.pdf');
+      label.selected = true; this.store.set('labelSheet:' + user, labels);
+    }
+    return this.reply(chat, labels.filter(entry => entry.selected).length + ' labels selected. Saved PDFs expire after 30 minutes.', [row('Build A4 sheet · two per page', 'labelBuild'), row('Clear saved labels', 'labelClear'), home]);
+  }
+  async invite(user, chat, value) {
+    const shop = (await this.shops(user)).find(entry => entry.id === value.shopId && entry.owner === user);
+    if (!shop) throw new Error('Only the shop owner can invite staff.');
+    const error = this.staffError(user, shop); if (error) throw new Error(error);
+    const code = token();
+    this.store.set('staffInvite:' + digest(code), { owner: user, shopId: shop.id, role: value.role, expires: Date.now() + 900000 });
+    const bot = await this.telegram('getMe', {}).catch(() => null);
+    const url = /^[A-Za-z0-9_]+$/.test(bot?.username || '') ? 'https://t.me/' + bot.username + '?start=invite_' + code : undefined;
+    return this.reply(chat, shop.name + '\nInvitation for ' + value.role + '\nExpires in 15 minutes and works once.\n\n' + (url || 'Ask the staff member to send /join ' + code), [home]);
+  }
+  async join(user, chat, code) {
+    if (!/^[a-f0-9]{24}$/.test(code)) throw new Error('Invalid invitation.');
+    let shopName;
+    this.store.transaction(() => {
+      const invite = this.store.get('staffInvite:' + digest(code));
+      const shop = invite && this.store.get('sellerShop:' + invite.shopId);
+      if (!invite || invite.expires <= Date.now() || shop?.owner !== invite.owner) throw new Error('The invitation expired or was revoked.');
+      if (user === shop.owner) throw new Error('You already own this shop.');
+      const error = this.staffError(shop.owner, shop, user); if (error) throw new Error(error);
+      this.store.set('sellerShop:' + shop.id, { ...shop, staff: { ...shop.staff, [user]: invite.role } });
+      this.store.set('sellerMembership:' + user, [...new Set([...(this.store.get('sellerMembership:' + user) || []), 'sellerShop:' + shop.id])]);
+      this.store.remove('staffInvite:' + digest(code)); shopName = shop.name;
+    });
+    this.record(user, undefined, 'Staff invitation accepted', shopName);
+    return this.reply(chat, 'You now have staff access to ' + shopName, [home]);
+  }
+  async removeStaff(user, chat, value) {
+    const shop = (await this.shops(user)).find(entry => entry.id === value.shopId && entry.owner === user);
+    if (!shop) throw new Error('Only the shop owner can remove staff.');
+    this.store.transaction(() => {
+      const staff = { ...shop.staff }; delete staff[value.id];
+      this.store.set('sellerShop:' + shop.id, { ...shop, staff });
+      this.store.set('sellerMembership:' + value.id, (this.store.get('sellerMembership:' + value.id) || []).filter(key => key !== 'sellerShop:' + shop.id));
+    });
+    this.record(user, shop.id, 'Staff removed', value.id);
+    return this.reply(chat, 'Staff access removed from ' + shop.name, [home]);
+  }
+  async disconnect(user, chat, id) {
+    const shop = (await this.shops(user)).find(entry => entry.id === id && entry.owner === user && !entry.legacy);
+    if (!shop) throw new Error('This connection cannot be removed from your account.');
+    this.store.transaction(() => {
+      for (const person of [user, ...Object.keys(shop.staff || {})]) {
+        this.store.set('sellerMembership:' + person, (this.store.get('sellerMembership:' + person) || []).filter(key => key !== 'sellerShop:' + id));
+      }
+      this.store.remove('sellerShop:' + id); this.store.remove('sellerAlert:' + id);
+      this.store.set('sellerAlertShops', (this.store.get('sellerAlertShops') || []).filter(value => value !== id));
+      const otherShops = this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%'").all().map(row => this.store.get(row.k));
+      if (!otherShops.some(entry => entry?.credentialKey === shop.credentialKey)) this.store.remove(shop.credentialKey);
+      for (const { k } of this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'staffInvite:%'").all()) {
+        if (this.store.get(k)?.shopId === id) this.store.remove(k);
+      }
+    });
+    for (const [key, link] of this.links) if (link.value?.shopId === id || link.value === id) this.links.delete(key);
+    this.record(user, id, 'Shop disconnected', shop.name);
+    return this.reply(chat, shop.name + ' disconnected.', [home]);
+  }
+  async health(user, chat) {
+    const shops = await this.shops(user); const lines = [];
+    for (const shop of shops) {
+      try {
+        for await (const page of this.getApi(shop).orders({ shopId: shop.id, size: 1,
+          createdAfter: apiDate(Date.now() - 86400000), createdBefore: apiDate(Date.now()) })) { void page; break; }
+        lines.push(shop.name + ' · API reachable');
+      }
+      catch { lines.push(shop.name + ' · reconnect required'); }
+    }
+    return this.reply(chat, 'Connections\nWhatsApp ' + (this.wa.online ? 'connected' : 'offline') + '\n' + (lines.join('\n') || 'No shops connected') +
+      '\nUse Reconnect Jumia to renew shop credentials. If WhatsApp is offline, the server owner needs to reconnect the sending session.', [row('Reconnect Jumia', 'connect'), row('Check again', 'health'), home]);
+  }
+  async summary(user, since = Date.now() - 86400000) {
+    const shops = (await this.shops(user)).filter(shop => shop.owner === user); const lines = [];
+    for (const shop of shops) {
+      let pending = 0, ready = 0, recent = 0;
+      for await (const page of this.getApi(shop).orders({ shopId: shop.id, country: this.config.country,
+        createdAfter: apiDate(Date.now() - 89 * 86400000), createdBefore: apiDate(Date.now()), sort: 'DESC', size: 50 })) {
+        for (const order of page) {
+          if (order.shopId?.toLowerCase() !== shop.id) continue;
+          if (Date.parse(order.createdAt) >= since) recent++;
+          if (order.status === 'PENDING') pending++;
+          if (order.status === 'READY_TO_SHIP') ready++;
+        }
+      }
+      const failed = this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'toolFeed:%' OR k LIKE 'sellerFeed:%'").all()
+        .map(row => this.store.get(row.k)).filter(feed => feed.shopId === shop.id && feed.failed && feed.terminalAt >= since).length;
+      lines.push(shop.name + '\nNew orders ' + recent + ' · Pending ' + pending + ' · Ready to Ship ' + ready + '\nFailed bot stock updates ' + failed);
+    }
+    return lines.join('\n\n') || 'No owned shops connected.';
+  }
+  async schedule(user, chat) {
+    const setting = this.store.get('sellerSchedule:' + user) || {};
+    return this.reply(chat, 'Summaries and reminders · Lagos time\nDaily summary ' + (setting.time || 'off') +
+      '\nPending-order reminder ' + (setting.remindHours ? 'every ' + setting.remindHours + ' hours' : 'off') +
+      '\nSend /digest HH:MM or /digest off. Send /remind HOURS (1–72), or /remind off.', [
+      row('Summary now', 'summary'), row('Daily at 8 am', 'digest8'), row('Remind every 4 hours', 'remind4'), home
+    ]);
+  }
+  async ticket(user, chat, message, planName) {
+    if (message.length < 5 || message.length > 1000 || /credentials|refresh[_ ]?token|client[_ ]?secret|[A-Za-z0-9_-]{60}/i.test(message)) throw new Error('Describe the issue in 5–1000 characters without passwords or API tokens.');
+    const tickets = this.store.get('supportTickets') || [];
+    if (tickets.filter(entry => entry.user === user && entry.status === 'open').length >= 3) throw new Error('You already have three open requests. Open My requests to follow them.');
+    const id = randomUUID();
+    this.store.set('supportTickets', [{ id, user, message, planName, status: 'open', at: Date.now(), replies: [] }, ...tickets].slice(0, 500));
+    return this.reply(chat, 'Request saved · ' + id.slice(0, 8) + '\nThe bot owner can reply through Support.', [row('My requests', 'tickets'), home]);
+  }
+  async tickets(user, chat) {
+    const tickets = (this.store.get('supportTickets') || []).filter(entry => user === this.owner || entry.user === user);
+    return this.reply(chat, tickets.slice(0, 10).map(entry => entry.id + '\n' + entry.status + ' · ' + entry.message +
+      (entry.replies.length ? '\nLatest reply ' + entry.replies.at(-1).message : '')).join('\n\n') || 'No support requests.', [home]);
+  }
+  async plans(user, chat) {
+    const current = this.plan(user), plans = Object.values(this.store.get('servicePlans') || {});
+    return this.reply(chat, 'Your plan ' + current.name + '\nShop limit ' + current.shops + ' · Staff per shop ' + current.staff +
+      '\nExpiry ' + (current.expires ? new Date(current.expires).toLocaleDateString('en-GB') : 'ongoing') +
+      '\nPlan requests are reviewed by the bot owner. Payment is arranged with the owner.', [
+      ...plans.map(plan => this.choice(user, 'requestPlan', plan.name, plan.name + ' · NGN ' + plan.price + ' / ' + plan.days + ' days')),
+      row('Ask about a plan', 'support'), home
+    ]);
+  }
+  async admin(user, chat) {
+    if (user !== this.owner) throw new Error('Only the bot owner can open this screen.');
+    const memberships = this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerMembership:%'").all();
+    const shops = this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%'").all();
+    const open = (this.store.get('supportTickets') || []).filter(entry => entry.status === 'open').length;
+    return this.reply(chat, 'Admin overview\nSeller/staff accounts ' + memberships.length + '\nConnected shops ' + shops.length +
+      '\nOpen support requests ' + open + '\nQueued updates ' + this.store.db.prepare("SELECT COUNT(*) n FROM kv WHERE k LIKE 'serviceNotice:%' OR k LIKE 'supportNotice:%'").get().n + '\nPending owner notices ' + this.store.db.prepare('SELECT COUNT(*) n FROM outbox').get().n + '\nWhatsApp ' + (this.wa.online ? 'connected' : 'offline') +
+      '\n\n/plan_set NAME SHOP_LIMIT STAFF_LIMIT DAYS PRICE_NGN\n/default_plan NAME\n/grant_plan TELEGRAM_ID NAME\n/reply_ticket TICKET_ID MESSAGE\n/close_ticket TICKET_ID', [row('Support inbox', 'tickets'), home]);
+  }
+  async demo(chat, step = 'home') {
+    const text = { home: 'Demo shop\nSample data for a prospective seller. Choose a task to try.',
+      order: 'Demo shop · Sample order 100001\nBlue phone case · Qty 1\nStatus Pending\nTap Pack sample order.',
+      packed: 'Demo sample packed\nTracking DEMO-001\nNext step Ready to Ship.',
+      ready: 'Demo sample Ready to Ship\nA real order would now offer its Jumia shipping label.',
+      stock: 'Demo product · Blue phone case\nCurrent stock 3\nSample requested total 10',
+      stockDone: 'Demo stock updated to 10. You can now explore the other sample actions.' };
+    const buttons = step === 'order' ? [row('Pack sample order', 'demo:packed')] : step === 'packed' ? [row('Ready to Ship', 'demo:ready')]
+      : step === 'stock' ? [row('Confirm sample stock', 'demo:stockDone')]
+      : [row('View sample order', 'demo:order'), row('Try sample stock update', 'demo:stock')];
+    return this.reply(chat, text[step] || text.home, [...buttons, row('Connect my Jumia shop', 'connect'), home]);
+  }
+  async handle(user, chat, input, action = '', callbackId, updateId) {
+    const join = input.match(/^\/(?:join\s+|start\s+invite_)([a-f0-9]{24})$/);
+    const toolAction = action.startsWith('tools:');
+    const command = input.match(/^\/(digest|remind|plan_set|default_plan|grant_plan|reply_ticket|close_ticket)(?:\s+(.*))?$/s);
+    const flow = this.flows.get(user);
+    const legacyStaff = this.config.shopId && (this.store.get('staff:' + this.config.shopId) || []).some(entry => entry.id === user);
+    const newStart = (/^\/start(?:\s|$)/.test(input) || action === 'home:menu') && user !== this.owner &&
+      !legacyStaff && !(this.store.get('sellerMembership:' + user) || []).length;
+    if (!toolAction && !join && !command && !newStart && !(flow && !input.startsWith('/')) && input !== '/tools') return false;
+    if (updateId !== undefined && !this.store.acceptMessage('telegram:' + updateId)) return true;
+    if (toolAction) this.flows.delete(user);
+    if (action && callbackId) await this.telegram('answerCallbackQuery', { callback_query_id: callbackId }).catch(() => {});
+    try {
+      if (join) { await this.join(user, chat, join[1]); return true; }
+      if (newStart) { await this.menu(user, chat); return true; }
+      if (command) { await this.command(user, chat, command[1], command[2] || ''); return true; }
+      if (input === '/tools') { await this.menu(user, chat); return true; }
+      if (!toolAction && flow) {
+        if (flow.expires <= Date.now()) { this.flows.delete(user); throw new Error('This step expired. Open Seller tools again.'); }
+        if (flow.kind === 'search') await this.search(user, chat, flow, input);
+        if (flow.kind === 'whatsapp') {
+          this.flows.delete(user);
+          await this.alerts(user, chat, 'alertSet', input.replace(/[ +()-]/g, ''));
+          const challenge = this.store.get('sellerAlert:account:' + user)?.challenge;
+          if (challenge?.expires > Date.now()) {
+            this.flows.set(user, { kind: 'verify', expires: challenge.expires });
+            await this.reply(chat, 'Send the six-digit code you received on WhatsApp.', [home]);
+          }
+        }
+        if (flow.kind === 'verify') { this.flows.delete(user); await this.alerts(user, chat, 'alertVerify', input); }
+        if (flow.kind === 'support') { this.flows.delete(user); await this.ticket(user, chat, input); }
+        if (flow.kind === 'quantity') {
+          this.flows.delete(user);
+          if (!/^(0|[1-9]\d{0,6})$/.test(input) || Number(input) > 1000000) throw new Error('Enter a stock total from 0 to 1,000,000.');
+          const shop = (await this.shops(user)).find(shop => shop.id === flow.value.shopId && shop.owner === user);
+          if (!shop || this.writeError(user)) throw new Error(this.writeError(user) || 'Shop access changed.');
+          const current = await this.stock(flow.value, this.getApi(shop));
+          if (current === undefined) throw new Error('Current stock could not be verified. Search again.');
+          if (current === Number(input)) { await this.reply(chat, 'Jumia already shows that stock total.', [home]); return true; }
+          const draft = { ...flow.value, current, target: Number(input), used: false };
+          await this.reply(chat, shop.name + '\n' + draft.label + '\nStock ' + current + ' → ' + input, [this.choice(user, 'stockConfirm', draft, 'Confirm stock update'), home]);
+        }
+        return true;
+      }
+      const [, operation, key] = action.split(':');
+      if (operation === 'home') await this.menu(user, chat);
+      else if (operation === 'connect') {
+        this.begin(user);
+        await this.reply(chat, 'Connect Jumia\nOpen Vendor Center API settings and copy your Client ID and Refresh Token.\n\nSend /credentials CLIENT_ID REFRESH_TOKEN here. The message is deleted before verification. Setup expires in 10 minutes.', [home]);
+      } else if (['search', 'orders'].includes(operation) && !key) await this.pickShop(user, chat, operation);
+      else if (['staff', 'disconnect', 'dropoff'].includes(operation) && !key) await this.pickShop(user, chat, operation, true);
+      else if (operation === 'whatsapp') {
+        this.flows.set(user, { kind: 'whatsapp', expires: Date.now() + 300000 });
+        await this.reply(chat, 'Send your WhatsApp number, including country code. One verified number receives alerts for all your shops.', [row('Enter verification code', 'verify'), row('Turn WhatsApp alerts off', 'alertsOff'), home]);
+      } else if (operation === 'verify') {
+        this.flows.set(user, { kind: 'verify', expires: Date.now() + 300000 });
+        await this.reply(chat, 'Send the six-digit WhatsApp code.', [home]);
+      } else if (operation === 'alertsOff') await this.alerts(user, chat, 'alertSet', 'off');
+      else if (operation === 'health') await this.health(user, chat);
+      else if (operation === 'summary') await this.reply(chat, await this.summary(user), [home]);
+      else if (operation === 'schedule') await this.schedule(user, chat);
+      else if (operation === 'digest8') await this.command(user, chat, 'digest', '08:00');
+      else if (operation === 'remind4') await this.command(user, chat, 'remind', '4');
+      else if (operation === 'history') {
+        const names = new Map((await this.shops(user)).map(shop => [shop.id, shop.name]));
+        const ids = new Set(names.keys());
+        const entries = (this.store.get('serviceActivity') || []).filter(entry => entry.user === user || ids.has(entry.shopId));
+        await this.reply(chat, entries.slice(0, 20).map(entry => new Date(entry.at).toLocaleString('en-GB', { timeZone: 'Africa/Lagos' }) + ' · ' + entry.action + '\n' + (names.get(entry.shopId) || '') + ' · By ' + entry.user + ' · ' + entry.detail).join('\n\n') || 'No recorded actions yet.', [home]);
+      } else if (['labels', 'labelCenter', 'labelAdd', 'labelBuild', 'labelClear'].includes(operation)) await this.labelAction(user, chat, operation, key);
+      else if (operation === 'support') { this.flows.set(user, { kind: 'support', expires: Date.now() + 600000 }); await this.reply(chat, 'Describe your issue in one message. Leave out passwords and API tokens.', [row('My requests', 'tickets'), home]); }
+      else if (operation === 'tickets') await this.tickets(user, chat);
+      else if (operation === 'feed') await this.feed(user, chat, key);
+      else if (operation === 'plans') await this.plans(user, chat);
+      else if (operation === 'admin') await this.admin(user, chat);
+      else if (operation === 'demo') await this.demo(chat, key);
+      else {
+        const link = this.links.get(key);
+        if (!link || link.user !== user || link.kind !== operation || link.expires <= Date.now()) throw new Error('This button expired. Open Seller tools again.');
+        const value = link.value;
+        if (['search', 'orders', 'staff', 'disconnect', 'dropoff'].includes(operation)) {
+          const shop = (await this.shops(user)).find(shop => shop.id === value && (!['staff', 'disconnect', 'dropoff'].includes(operation) || shop.owner === user));
+          if (!shop) throw new Error('This shop is not available to your account.');
+          await this.openShop(user, chat, operation, shop);
+        } else if (operation === 'clearDropoff') {
+          const shop = (await this.shops(user)).find(shop => shop.id === value && shop.owner === user);
+          if (!shop) throw new Error('Only the shop owner can change this setting.');
+          this.store.remove('dropoff:' + value); await this.reply(chat, 'Saved centre cleared.', [home]);
+        } else if (operation === 'product') await this.product(user, chat, value);
+        else if (operation === 'quantity') { this.flows.set(user, { kind: 'quantity', value, expires: Date.now() + 300000 }); await this.reply(chat, 'Send the new total stock for ' + value.label, [home]); }
+        else if (operation === 'stockConfirm') await this.stockConfirm(user, chat, value);
+        else if (operation === 'invite') await this.invite(user, chat, value);
+        else if (operation === 'removeStaff') await this.reply(chat, 'Remove staff ' + value.id + ' from this shop?', [this.choice(user, 'confirmStaffRemoval', value, 'Confirm removal'), home]);
+        else if (operation === 'confirmStaffRemoval') { this.links.delete(key); await this.removeStaff(user, chat, value); }
+        else if (operation === 'confirmDisconnect') { this.links.delete(key); await this.disconnect(user, chat, value); }
+        else if (operation === 'requestPlan') { this.links.delete(key); await this.ticket(user, chat, 'Plan request for ' + value, value); }
+        else throw new Error('Unknown action. Open Seller tools.');
+      }
+      // Feed identifiers are scoped separately because updates survive process restarts.
+    } catch (error) { await this.reply(chat, error.message || 'Could not complete this step. Open Connection recovery.', [home]); }
+    return true;
+  }
+  async command(user, chat, name, argument) {
+    if (name === 'digest' || name === 'remind') {
+      if (name === 'digest' && argument !== 'off' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(argument)) throw new Error('Use /digest HH:MM or /digest off, in Lagos time.');
+      if (name === 'remind' && argument !== 'off' && (!/^\d{1,2}$/.test(argument) || Number(argument) < 1 || Number(argument) > 72)) throw new Error('Use /remind 1–72 or /remind off.');
+      const settings = this.store.get('sellerSchedule:' + user) || {};
+      if (name === 'digest') settings.time = argument === 'off' ? null : argument;
+      else settings.remindHours = argument === 'off' ? null : Number(argument);
+      this.store.set('sellerSchedule:' + user, settings);
+      return this.schedule(user, chat);
+    }
+    if (user !== this.owner) throw new Error('Only the bot owner can use this command.');
+    const parts = argument.trim().split(/\s+/);
+    if (name === 'plan_set') {
+      const [label, shops, staff, days, price] = parts;
+      if (parts.length !== 5 || !/^[A-Za-z][A-Za-z0-9_-]{0,19}$/.test(label || '') ||
+        ![shops, staff, days, price].every(value => /^\d{1,7}$/.test(value || '')) || Number(shops) < 1 || Number(shops) > 50 || Number(staff) > 50 || Number(days) > 366) throw new Error('Use /plan_set NAME SHOP_LIMIT(1–50) STAFF_LIMIT(0–50) DAYS(0–366) PRICE_NGN');
+      const plans = this.store.get('servicePlans') || {};
+      this.store.set('servicePlans', { ...plans, [label]: { name: label, shops: Number(shops), staff: Number(staff), days: Number(days), price: Number(price) } });
+    } else if (name === 'default_plan') {
+      if (!(this.store.get('servicePlans') || {})[argument]) throw new Error('Create this plan first with /plan_set.');
+      this.store.set('defaultServicePlan', argument);
+    } else if (name === 'grant_plan') {
+      const [person, label] = parts; const plan = (this.store.get('servicePlans') || {})[label];
+      if (parts.length !== 2 || !/^[1-9]\d{0,15}$/.test(person || '') || !plan) throw new Error('Use /grant_plan TELEGRAM_ID PLAN_NAME');
+      this.store.set('subscription:' + person, { name: label, startedAt: Date.now(), expires: plan.days ? Date.now() + plan.days * 86400000 : null });
+      this.record(user, undefined, 'Subscription granted', person + ' · ' + label);
+    } else if (name === 'reply_ticket' || name === 'close_ticket') {
+      const [id, ...message] = parts; const tickets = this.store.get('supportTickets') || [];
+      const ticket = tickets.find(entry => entry.id === id); if (!ticket) throw new Error('Ticket not found.');
+      if (name === 'close_ticket') ticket.status = 'closed';
+      else {
+        const text = message.join(' '); if (!text || text.length > 1000) throw new Error('Enter a reply up to 1000 characters.');
+        ticket.replies.push({ at: Date.now(), message: text }); ticket.replies = ticket.replies.slice(-20);
+      }
+      this.store.set('supportTickets', tickets);
+      this.store.set('supportNotice:' + id, { user: ticket.user, text: 'Support update · ' + id.slice(0, 8) + '\n' + (name === 'close_ticket' ? 'Request closed.' : message.join(' ')) });
+    }
+    return this.reply(chat, 'Saved.', [home]);
+  }
+  async checkFeeds() {
+    const feeds = this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'toolFeed:%' OR k LIKE 'sellerFeed:%'").all();
+    const pending = feeds.filter(({ k }) => !this.store.get(k).terminalAt);
+    const batch = [...pending.slice(this.feedOffset), ...pending.slice(0, this.feedOffset)].slice(0, 20);
+    this.feedOffset = pending.length ? (this.feedOffset + batch.length) % pending.length : 0;
+    for (const { k } of batch) {
+      const update = this.store.get(k);
+      if (update.terminalAt) continue;
+      const shop = this.store.get('sellerShop:' + update.shopId);
+      if (!shop || shop.owner !== update.user) continue;
+      try {
+        const id = k.slice(k.indexOf(':') + 1);
+        const result = await this.getApi(shop).feedStatus(id);
+        if (!['COMPLETED', 'FAILED'].includes(result.status)) continue;
+        const failed = result.status === 'FAILED' || Number(result.failed) > 0;
+        this.store.transaction(() => {
+          this.store.set(k, { ...update, terminalAt: Date.now(), failed });
+          this.store.set('serviceNotice:' + id, { user: update.user, shopId: shop.id,
+            text: shop.name + '\nStock update ' + (failed ? 'failed or partly failed' : 'completed') + '\n' + update.variant.sku + ' · requested ' + update.target });
+        });
+        this.record(update.user, shop.id, failed ? 'Stock update failed' : 'Stock update completed', update.variant.sku);
+      } catch { console.error('Seller feed status check deferred'); }
+    }
+  }
+  async tick() {
+    const now = Date.now(); if (now < this.nextCheck) return;
+    this.nextCheck = now + 60000;
+    await this.checkFeeds();
+    for (const [id, flow] of this.flows) if (flow.expires <= now) this.flows.delete(id);
+    const keys = this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerSchedule:%' OR k LIKE 'supportNotice:%' OR k LIKE 'labelSheet:%' OR k LIKE 'staffInvite:%' OR k LIKE 'serviceNotice:%'").all();
+    for (const { k } of keys) {
+      try {
+        const value = this.store.get(k);
+        if (k.startsWith('serviceNotice:')) {
+          const shop = this.store.get('sellerShop:' + value.shopId);
+          if (shop?.owner === value.user) await this.reply(value.user, value.text, [home]);
+          this.store.remove(k); continue;
+        }
+        if (k.startsWith('supportNotice:')) { await this.reply(value.user, value.text, [home]); this.store.remove(k); continue; }
+        if (k.startsWith('staffInvite:')) { if (value.expires <= now) this.store.remove(k); continue; }
+        if (k.startsWith('labelSheet:')) { const fresh = value.filter(entry => entry.expires > now); fresh.length ? this.store.set(k, fresh) : this.store.remove(k); continue; }
+        const user = k.slice('sellerSchedule:'.length);
+        if (!this.wa.online || this.writeError(user)) continue;
+        const destination = this.store.get('sellerAlert:account:' + user)?.jid;
+        if (!destination) continue;
+        const local = new Date(now + 3600000).toISOString(); const day = local.slice(0, 10), time = local.slice(11, 16);
+        const digestDue = value.time && time >= value.time && value.lastDigest !== day;
+        const reminderDue = value.remindHours && now - (value.lastReminder || 0) >= value.remindHours * 3600000;
+        if (!digestDue && !reminderDue) continue;
+        const summary = await this.summary(user);
+        const active = this.store.get(k);
+        if (this.store.get('sellerAlert:account:' + user)?.jid !== destination || active?.time !== value.time || active?.remindHours !== value.remindHours) continue;
+        if (digestDue || /Pending [1-9]/.test(summary)) await this.wa.send((digestDue ? 'Daily Jumia summary' : 'Pending Jumia orders reminder') + '\n\n' + summary, destination);
+        const latest = this.store.get(k);
+        if (latest?.time === value.time && latest.remindHours === value.remindHours) this.store.set(k, { ...latest,
+          ...(digestDue ? { lastDigest: day } : {}), ...(reminderDue ? { lastReminder: now } : {}) });
+      } catch { console.error('Seller scheduled task deferred'); }
+    }
+  }
+}
