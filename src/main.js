@@ -24,7 +24,16 @@ if (!/^[A-Z]{2}$/.test(c.country) || !/^jumia-[a-z]{2}$/.test(c.businessClient))
 const store = new Store(resolve(process.env.DATA_DIR || './data'), process.env.DATA_KEY || '');
 if (!store.acquire()) throw new Error('Another bot instance holds this database lease. Use one process only.');
 const api = new Jumia(c, store);
-const onboarding = c.shopId ? createOnboarding(store, c.shopId) : null;
+const onboarding = createOnboarding(store, c.shopId, async () => {
+  const reserved = new Set(c.shopId ? [c.shopId.toLowerCase()] : []);
+  for await (const page of api.pages('/shops', {}, 'shops')) {
+    for (const shop of page) {
+      if (typeof shop.id === 'string') reserved.add(shop.id.toLowerCase());
+    }
+  }
+  if (!reserved.size) throw new Error('Existing owner shops could not be verified');
+  return reserved;
+});
 
 const telegramToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
 const telegramOwner = process.env.TELEGRAM_OWNER_ID?.trim();
