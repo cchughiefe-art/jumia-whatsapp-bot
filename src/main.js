@@ -591,7 +591,7 @@ async function configureSellerAlerts(chat, shop, operation, input) {
   if (operation === 'alerts') {
     const state = prior.jid ? 'Verified number ending ' + prior.jid.split('@')[0].slice(-4) : 'No verified number';
     return telegramReply(chat, shop.name + '\n' + state +
-      '\n\nSet your number: /shop_alert ' + shop.id + ' PHONE\nUse international digits, then enter the code sent to WhatsApp.');
+      '\n\nSet your number: ' + (shop.id.startsWith('account:') ? '/whatsapp PHONE' : '/shop_alert ' + shop.id + ' PHONE') + '\nUse international digits, then enter the code sent to WhatsApp.');
   }
   if (operation === 'alertVerify') {
     if (!prior.challenge || prior.challenge.expires <= Date.now() || prior.challenge.attempts >= 5) {
@@ -627,10 +627,50 @@ async function configureSellerAlerts(chat, shop, operation, input) {
   const jid = input + '@s.whatsapp.net';
   await wa.send('Your Jumia seller alert verification code is ' + code + '. If you did not request this, ignore it.', jid);
   store.set(key, { ...(store.get(key) || {}), challenge: { jid, hash: alertCodeHash(shop.id, code), expires: now + 300000, attempts: 0 } });
-  return telegramReply(chat, 'Enter the WhatsApp code with /shop_verify ' + shop.id + ' CODE');
+  return telegramReply(chat, 'Enter the WhatsApp code with ' + (shop.id.startsWith('account:') ? '/verify_whatsapp CODE' : '/shop_verify ' + shop.id + ' CODE'));
+}
+
+async function configureAccountAlerts(user, chat, operation, input) {
+  const account = { id: 'account:' + user, name: 'All your connected shops' };
+  await configureSellerAlerts(chat, account, operation, input);
+  const setting = store.get('sellerAlert:' + account.id);
+  store.transaction(() => {
+    const owned = (store.get('sellerMembership:' + user) || []).map(key => store.get(key))
+      .filter(shop => shop?.owner === user);
+    const active = new Set(store.get('sellerAlertShops') || []);
+    active.delete(account.id);
+    const accounts = new Set(store.get('sellerAlertAccounts') || []);
+    if (setting?.jid) accounts.add(user);
+    else accounts.delete(user);
+    store.set('sellerAlertAccounts', [...accounts]);
+    for (const shop of owned) {
+      if (input === 'off' && operation === 'alertSet') {
+        store.remove('sellerAlert:' + shop.id);
+        active.delete(shop.id);
+      } else if (setting?.jid) {
+        const prior = store.get('sellerAlert:' + shop.id);
+        if (prior?.jid !== setting.jid) store.set('sellerAlert:' + shop.id, { jid: setting.jid, cursor: Date.now() });
+        active.add(shop.id);
+      }
+    }
+    store.set('sellerAlertShops', [...active]);
+  });
 }
 
 async function scanSellerAlerts() {
+  for (const user of store.get('sellerAlertAccounts') || []) {
+    const setting = store.get('sellerAlert:account:' + user);
+    if (!setting?.jid) continue;
+    const active = new Set(store.get('sellerAlertShops') || []);
+    for (const key of store.get('sellerMembership:' + user) || []) {
+      const shop = store.get(key);
+      if (shop?.owner !== user) continue;
+      const prior = store.get('sellerAlert:' + shop.id);
+      if (prior?.jid !== setting.jid) store.set('sellerAlert:' + shop.id, { jid: setting.jid, cursor: Date.now() });
+      active.add(shop.id);
+    }
+    store.set('sellerAlertShops', [...active]);
+  }
   for (const id of store.get('sellerAlertShops') || []) {
     if (!wa.online) return;
     const shop = store.get('sellerShop:' + id);
@@ -880,6 +920,16 @@ async function pollTelegram() {
           } catch {
             await telegramReply(message.chat.id, 'Could not retrieve shop IDs from Jumia. Check the connection and try again.');
           }
+          continue;
+        }
+        const accountAlert = input.match(/^\/(whatsapp|verify_whatsapp)(?:\s+([0-9]+|off))?$/);
+        if (accountAlert) {
+          if (!store.acceptMessage('telegram:' + update.update_id)) continue;
+          try {
+            await configureAccountAlerts(user, message.chat.id,
+              accountAlert[1] === 'verify_whatsapp' ? 'alertVerify' : accountAlert[2] ? 'alertSet' : 'alerts',
+              accountAlert[2]);
+          } catch { await telegramReply(message.chat.id, 'Could not link WhatsApp. Check the connection and try again.'); }
           continue;
         }
         const shopChoice = input.match(/^\/myshops\s+([a-f0-9]{16})(?:\s+([1-9]\d?))?$/);
