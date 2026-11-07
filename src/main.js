@@ -1282,7 +1282,7 @@ async function sendWhatsAppNotice(text) {
 }
 
 let commands;
-const wa = new WhatsApp(c, store, (owner, text) => telegramEnabled ? null : commands.handle(owner, text));
+const wa = new WhatsApp(c, store, (owner, text) => commands.handle(owner, text));
 const monitor = new Monitor(api, store, c, sendWhatsAppNotice);
 commands = new Commands(api, store, c, monitor);
 const sellerTools = new SellerTools({

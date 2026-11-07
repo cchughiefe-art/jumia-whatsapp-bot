@@ -53,6 +53,7 @@ function harness(t, realLimiter = false) {
     limited(fn) { return realLimiter ? Jumia.prototype.limited.call(this, fn) : fn(); }
   }
   class WA {
+    constructor(config, store, handle) { this.handle = handle; }
     online = true;
     async send(text, jid = '2348000000000@s.whatsapp.net') { sent.push({ text, jid }); }
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
@@ -489,4 +490,20 @@ test('Ready to Ship requires the current selected package and submits only once'
   client.items = async () => ({ items: [item(shopA, { status: 'CANCELED', trackingNumber: 'TRACK' })] });
   await assert.rejects(h.app.handleFulfillment(user, 'submitReady:' + stale.id, undefined, { api: client }), /status changed/);
   assert.equal(writes, 1);
+});
+
+ test('WhatsApp owner commands remain responsive with Telegram enabled', async t => {
+  const h = harness(t);
+  const help = await h.app.wa.handle(h.app.c.ownerPhone, '!j help');
+  assert.match(help, /Jumia WhatsApp controls/);
+  let requested;
+  h.app.api.variation = async sku => {
+    requested = sku;
+    return { product: { name: 'iPhone 12 Back Glass' }, variation: {
+      id: itemId, sellerSku: sku, businessClients: []
+    } };
+  };
+  const product = await h.app.wa.handle(h.app.c.ownerPhone, '!j product IPHONE12-BACK-GLASS-BLACK');
+  assert.equal(requested, 'IPHONE12-BACK-GLASS-BLACK');
+  assert.match(product, /IPHONE12-BACK-GLASS-BLACK/);
 });
