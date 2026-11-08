@@ -1,4 +1,5 @@
 import { BulkFulfillment } from '../src/bulk-fulfillment.js';
+import { CancellationAlerts } from '../src/cancellations.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Navigation } from '../src/navigation.js';
 import { orderMightBelong, verifiedOrder, orderQueuePages } from '../src/orders.js';
@@ -31,6 +32,85 @@ const providerId = '77777777-7777-7777-7777-777777777777';
 const user = '200';
 const other = '300';
 const owner = '100';
+
+test('previously notified orders receive one durable cancellation update on both channels without another credit',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');let status='PENDING';
+  const b=h.app.sellerTools.billing;h.app.store.set('billingAccount:'+user,{mode:'credits',trialEligible:true,createdAt:Date.now()-60000});
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});
+  h.setHandler(url=>url.pathname==='/shops'?Response.json({shops:[]}):url.pathname==='/orders'?Response.json({orders:[{id:orderId,number:'CANCEL-ME',shopIds:[shopA],createdAt:new Date().toISOString()}]}):Response.json({orderId,items:[item(shopA,{status})]}));
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(b.balance(user).available,19);assert.equal(b.balance(user).used,1);
+  status='CANCELED';await h.app.cancellationAlerts.scan();
+  await h.app.deliverTelegramReplies();await h.app.deliverSellerNotifications();
+  assert.equal(h.sent.filter(row=>row.text?.includes('was cancelled.')).length,1);
+  assert.equal(h.replies.filter(row=>row.body?.text?.includes('was cancelled.')).length,1);
+  assert.match(h.sent.at(-1).text,/Order CANCEL-ME was cancelled/);
+  assert.equal(b.balance(user).available,19);assert.equal(b.balance(user).used,1);
+  const restarted=new CancellationAlerts({...h.app.cancellationAlerts});await restarted.scan();
+  await h.app.deliverTelegramReplies();await h.app.deliverSellerNotifications();
+  assert.equal(h.sent.filter(row=>row.text?.includes('was cancelled.')).length,1);
+});
+
+test('cancellation backfill needs prior transport acceptance and still sends at zero credits',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.app.store.set('billingAccount:'+user,{mode:'credits',createdAt:Date.now()-60000});
+  const id=h.app.store.queueOrderReply({chat_id:user,text:'Not yet accepted'},shopA,user,'ZERO',{orderId,createdAt:new Date().toISOString()});
+  h.setHandler(()=>Response.json({orderId,items:[item(shopA,{status:'CANCELED'})]}));
+  await h.app.cancellationAlerts.scan();assert.equal(h.calls.length,0);
+  h.app.store.replyDone(id);
+  await h.app.cancellationAlerts.scan();await h.app.deliverTelegramReplies();
+  assert.ok(h.replies.some(row=>row.body?.text?.includes('Order ZERO was cancelled.')));
+  assert.equal(h.app.sellerTools.billing.balance(user).used,0);
+});
+
+test('cancellation notifications retry independently and are not duplicated by another scan or shipment watch',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});
+  h.app.store.trackAlert('telegram:original',shopA,user,'Telegram','RETRY',Date.now(),{orderId,createdAt:new Date().toISOString()});h.app.store.updateAlert('telegram:original','sent');
+  const shop=h.app.store.get('sellerShop:'+shopA);
+  h.app.store.set('shipmentWatches',[{shopId:shopA,orderId,owner:user,expires:Date.now()+60000}]);
+  observeShipment(h.app.store,shop,orderId,'RETRY',[item()]);
+  h.setHandler(()=>Response.json({orderId,items:[item(shopA,{status:'CANCELED'})]}));
+  observeShipment(h.app.store,shop,orderId,'RETRY',[item(shopA,{status:'CANCELED'})]);
+  await h.app.cancellationAlerts.scan();h.failTelegram();await h.app.deliverTelegramReplies();await h.app.deliverSellerNotifications();
+  assert.equal(h.sent.filter(row=>row.text?.includes('was cancelled.')).length,1);
+  assert.equal(h.sent.filter(row=>row.text?.startsWith('Shipment update')).length,0);
+  assert.equal(h.app.store.alertHistory(user).filter(row=>row.channel==='Telegram'&&row.state==='pending').length,1);
+  h.recoverTelegram();h.app.store.db.prepare('UPDATE telegram_replies SET available=0').run();
+  await h.app.deliverTelegramReplies();await h.app.cancellationAlerts.scan();await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(row=>row.body?.text?.includes('was cancelled.')).length,1);
+});
+
+test('partial cancellation is labelled accurately and later cancellation of the remaining item produces one update',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');let second='PENDING';
+  h.app.store.trackAlert('whatsapp:original',shopA,user,'WhatsApp','PARTIAL',Date.now(),{orderId});h.app.store.updateAlert('whatsapp:original','sent');
+  h.setHandler(()=>Response.json({orderId,items:[item(shopA,{status:'CANCELED'}),item(shopA,{id:feedId,status:second})]}));
+  await h.app.cancellationAlerts.scan();await h.app.deliverTelegramReplies();
+  assert.match(textReplies(h),/was partially cancelled.*1 of 2 items cancelled/s);
+  await h.app.cancellationAlerts.scan();await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(row=>row.body?.text?.includes('was partially cancelled')).length,1);
+  second='CANCELLED';await h.app.cancellationAlerts.scan();await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(row=>row.body?.text?.includes('was cancelled.')).length,1);
+});
+
+test('cancellation scans reject foreign items and recheck ownership after the API read',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.app.store.trackAlert('telegram:original',shopA,user,'Telegram','PRIVATE',Date.now(),{orderId});h.app.store.updateAlert('telegram:original','sent');
+  h.setHandler(()=>Response.json({orderId,items:[item(shopB,{status:'CANCELED'})]}));
+  await assert.rejects(h.app.cancellationAlerts.scan(),/ownership|Unexpected shop/);assert.equal(h.app.store.pendingReplies().length,0);
+  h.setHandler(()=>{h.app.store.set('sellerShop:'+shopA,{...h.app.store.get('sellerShop:'+shopA),owner:other});return Response.json({orderId,items:[item(shopA,{status:'CANCELED'})]});});
+  await h.app.cancellationAlerts.scan();assert.equal(h.app.store.pendingReplies().length,0);
+});
+
+test('one failed cancellation lookup does not block another order and failed lookups remain retryable',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');let failing=true;
+  for(const id of [orderId,feedId]){h.app.store.trackAlert('telegram:'+id,shopA,user,'Telegram',id,Date.now(),{orderId:id});h.app.store.updateAlert('telegram:'+id,'sent');}
+  h.setHandler(url=>{const id=url.searchParams.get('orderId');return id===orderId&&failing?Response.json({}, {status:403}):Response.json({orderId:id,items:[item(shopA,{status:'CANCELED'})]});});
+  await assert.rejects(h.app.cancellationAlerts.scan());await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(row=>row.body?.text?.includes('was cancelled.')).length,1);
+  failing=false;await h.app.cancellationAlerts.scan();await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(row=>row.body?.text?.includes('was cancelled.')).length,2);
+});
 
 test('manual credit approval resumes parked order alerts and bills once across Telegram and WhatsApp',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');const b=h.app.sellerTools.billing;
@@ -199,7 +279,7 @@ function harness(t, realLimiter = false) {
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
   }
   context = vm.createContext({
-    BulkFulfillment, AsyncLocalStorage, Navigation, orderMightBelong, verifiedOrder, orderQueuePages, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
+    BulkFulfillment, CancellationAlerts, AsyncLocalStorage, Navigation, orderMightBelong, verifiedOrder, orderQueuePages, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
     resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
     fetch: fetcher, delay: async () => {}, WhatsApp: WA,
     console: { error: (...args) => logs.push(args), log: () => {} },
@@ -211,7 +291,7 @@ function harness(t, realLimiter = false) {
     store, api, wa, c, stop: telegramStop, pollTelegram, processTelegramUpdate, configureAccountAlerts,
     configureSellerAlerts, scanSellerAlerts, deliverSellerNotifications, deliverOrderPhotos, deliverOrderNotices,
     sellerDashboard, recoverWriteFeeds, deliverTelegramReplies, scanShipmentWatches, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment, handleStock, stockState:()=>stockFlow,
-    fulfillmentSessions, sendWhatsAppNotice, itemMoney, sellerTools
+    fulfillmentSessions, sendWhatsAppNotice, itemMoney, sellerTools, cancellationAlerts
   };`, context);
   const app = context.audit;
   app.store.set('oauth', { access_token: 'owner-access', refresh_token: 'owner-refresh', expiresAt: Date.now() + 3600000 });

@@ -5,13 +5,14 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {Store} from '../src/store.js';
-import {Billing,bundles} from '../src/billing.js';
+import {Billing,bundles,freeTrialOrders} from '../src/billing.js';
 import {eraseSeller} from '../src/privacy.js';
 const owner='100',user='200',other='300',shop='shop-a';
 function fixture(t){
   const dir=mkdtempSync(join(tmpdir(),'billing-')),key=randomBytes(32).toString('base64'),store=new Store(dir,key);
   let now=Date.now();const b=new Billing(store,owner,()=>now);
   b.saveBank(owner,'Test Bank | 0123456789 | Courage Test');b.enable(owner);b.account(user);b.account(other);
+  for(const id of [user,other])store.set('billingAccount:'+id,{...b.account(id),trialEligible:false});
   store.set('sellerShop:'+shop,{id:shop,owner:user});store.set('sellerMembership:'+user,['sellerShop:'+shop]);
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
   return {store,b,dir,key,advance:ms=>{now+=ms;},paid:(bundle='bundle',ref='BANK-REAL-0001')=>{const i=b.create(user,bundle);b.report(user,i.id,'CLAIM-123456');b.approve(owner,i.id,ref,i.amount);return i;},queue:(id,channel='Telegram',orderId='order-a',createdAt=new Date(now+1).toISOString())=>{
@@ -23,10 +24,10 @@ test('published pricing is exactly NGN20 for one and NGN500 for 30, with bank de
   const f=fixture(t);assert.throws(()=>f.b.enable(other),/Only/);assert.throws(()=>f.b.saveBank(other,'Bad'),/Only/);
   f.store.remove('billingSettings');assert.throws(()=>f.b.enable(owner),/bank/);
 });
-test('existing sellers and the owner retain free access while new sellers use credits only after activation',t=>{
+test('existing sellers and the owner retain free access while new sellers are trial eligible before payment activation',t=>{
   const f=fixture(t);f.store.remove('billing:grandfathered');f.store.set('sellerMembership:400',['sellerShop:old']);
   const b=new Billing(f.store,owner);assert.equal(b.account('400').mode,'free');assert.equal(b.account(owner).mode,'free');assert.equal(b.account('500').mode,'credits');
-  f.store.remove('billingSettings');assert.equal(b.account('600').mode,'free');
+  f.store.remove('billingSettings');assert.equal(b.account('600').mode,'credits');assert.equal(b.account('600').trialEligible,true);
 });
 test('payment claims do not add credits and manual receipt approval is exact, authorized and idempotent',t=>{
   const f=fixture(t),i=f.b.create(user,'bundle');assert.equal(f.b.create(user,'bundle').id,i.id);
@@ -116,4 +117,52 @@ test('wallet balances, paid receipts and reserved orders persist across database
     b.finish(b.begin('telegram:reserve'));assert.deepEqual({...b.balance(user)},{available:29,held:0,used:1});
     assert.equal(b.usage(user)[0].orderNumber,'ORDER-order-a');assert.equal(b.usage(other).length,0);
   }finally{reopened.close();}
+});
+
+test('a verified new vendor gets twenty free orders exactly once, independently of payment activation',t=>{
+  const f=fixture(t),seller='500',id='11111111-1111-1111-1111-111111111111';
+  f.store.remove('billingSettings');
+  assert.equal(freeTrialOrders,20);f.b.startTrial(seller);assert.equal(f.b.balance(seller).available,0);
+  f.store.set('sellerShop:'+id,{id,owner:seller});f.store.set('sellerMembership:'+seller,['sellerShop:'+id]);
+  f.b.startTrial(seller);f.b.startTrial(seller);
+  const restored=new Billing(f.store,owner);restored.startTrial(seller);
+  assert.equal(restored.balance(seller).available,20);assert.equal(restored.trial(seller).available,20);
+  f.store.set('billingAccount:600',{mode:'free',createdAt:Date.now()});
+  f.store.set('sellerMembership:600',['sellerShop:'+id]);restored.startTrial('600');
+  assert.equal(restored.account('600').mode,'free');assert.equal(restored.balance('600').available,0);
+});
+
+test('twenty unique orders exhaust the trial once across both channels; the next waits for manual top-up',t=>{
+  const f=fixture(t);f.store.set('billingAccount:'+user,{mode:'credits',trialEligible:true,createdAt:Date.now()-60000});f.b.startTrial(user);
+  for(let n=0;n<20;n++){
+    f.queue('telegram:trial-'+n,'Telegram','trial-'+n);f.queue('whatsapp:trial-'+n,'WhatsApp','trial-'+n);
+    const one=f.b.begin('telegram:trial-'+n),two=f.b.begin('whatsapp:trial-'+n);assert.equal(one.key,two.key);
+    f.b.finish(one);f.b.finish(two);
+  }
+  assert.deepEqual({...f.b.balance(user)},{available:0,held:0,used:20});assert.equal(f.b.trial(user).used,20);
+  f.queue('telegram:trial-21','Telegram','trial-21');assert.equal(f.b.begin('telegram:trial-21').allowed,false);
+  f.store.trackAlert('telegram:cancel',shop,user,'Telegram','trial-0',Date.now(),{orderId:'trial-0',kind:'cancellation',createdAt:new Date(Date.now()+1000).toISOString()});
+  assert.equal(f.b.begin('telegram:cancel').allowed,true);assert.equal(f.b.balance(user).available,0);
+  f.paid('single');f.b.finish(f.b.begin('telegram:trial-21'));
+  assert.equal(f.b.balance(user).used,21);assert.equal(f.b.balance(user).available,0);assert.equal(f.b.trial(user).used,20);
+});
+
+test('trial deletion forfeits free credits and hashed claims prevent resets through the same user or shop',t=>{
+  const f=fixture(t);f.store.set('billingAccount:'+user,{mode:'credits',trialEligible:true,createdAt:Date.now()});f.b.startTrial(user);
+  assert.equal(f.b.balance(user).available,20);eraseSeller(f.store,user);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM billing_credits WHERE user=?').get(user).n,0);
+  f.store.set('sellerShop:'+shop,{id:shop,owner:other});f.store.set('sellerMembership:'+other,['sellerShop:'+shop]);
+  f.store.set('billingAccount:'+other,{mode:'credits',trialEligible:true,createdAt:Date.now()});f.b.startTrial(other);
+  assert.equal(f.b.balance(other).available,0,'the same shop cannot claim another trial');
+  const fresh='new-shop';f.store.set('sellerShop:'+fresh,{id:fresh,owner:user});f.store.set('sellerMembership:'+user,['sellerShop:'+fresh]);f.b.startTrial(user);
+  assert.equal(f.b.balance(user).available,0,'the same user cannot reset by deleting and reconnecting');
+});
+
+test('trial top-ups stay separate from eligibility and unused paid credits still block deletion',t=>{
+  const f=fixture(t);f.store.set('billingAccount:'+user,{mode:'credits',trialEligible:true,createdAt:Date.now()-60000});f.b.startTrial(user);f.paid('single');
+  assert.equal(f.b.balance(user).available,21);assert.equal(f.b.trial(user).available,20);
+  assert.throws(()=>eraseSeller(f.store,user),/still has order credits/);
+  f.queue('telegram:one');const ticket=f.b.begin('telegram:one');assert.equal(f.b.trial(user).held,1);f.b.finish(ticket);
+  assert.equal(f.b.trial(user).available,19);assert.equal(f.b.balance(user).available,20);
+  assert.throws(()=>eraseSeller(f.store,user),/still has order credits/);
 });

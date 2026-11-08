@@ -56,12 +56,24 @@ test('new sellers see guided setup and demo without any Jumia calls', async t =>
   const f = fixture(t); let calls = 0; f.tools.getApi = () => { calls++; throw Error('real API'); };
   assert.equal(await f.tools.handle(user, user, '/start'), true);
   assert.match(f.replies.at(-1).text, /Connect your first/);
+  assert.match(f.replies.at(-1).text,/20 free order alerts/);
   await f.tools.handle(user, user, '', 'tools:demo:order');
   await f.tools.handle(user, user, '', 'tools:demo:packed');
   await f.tools.handle(user, user, '', 'tools:demo:ready');
   await f.tools.handle(user, user, '', 'tools:demo:stock');
   await f.tools.handle(user, user, '', 'tools:demo:stockDone');
   assert.equal(calls, 0); assert.equal(f.feeds.length, 0);
+});
+
+test('new vendor dashboard shows twenty free alerts and WhatsApp setup; staff never gets owner trial information',async t=>{
+  const f=fixture(t);f.connect(user);f.store.set('billingAccount:'+user,{mode:'credits',trialEligible:true,createdAt:Date.now()});
+  await f.tools.menu(user,user);
+  assert.match(f.replies.at(-1).text,/Free trial: 20\/20/);assert.match(f.replies.at(-1).text,/Next: Settings/);
+  await f.tools.handle(user,user,'/billing');assert.match(f.replies.at(-1).text,/20 of 20 free order alerts/);
+  assert.ok(!f.replies.at(-1).buttons.flat().some(b=>b.text.includes('NGN 500')),'payment choices stay off before owner activation');
+  const original=f.store.get('sellerShop:'+shopId);f.store.set('sellerShop:'+shopId,{...original,staff:{[other]:'viewer'}});f.store.set('sellerMembership:'+other,['sellerShop:'+shopId]);
+  await f.tools.menu(other,other);assert.doesNotMatch(f.replies.at(-1).text,/Free trial|Total order credits/);
+  assert.equal(f.tools.billing.balance(other).available,0);
 });
 
 test('product search shows a photo and current stock, then submits a one-use confirmation', async t => {
@@ -244,6 +256,7 @@ test('seller dashboards share a compact layout while names and settings stay iso
 test('billing UI submits claims without credits and requires owner bank verification plus confirmation',async t=>{
   const f=fixture(t),b=f.tools.billing;f.connect(user);
   b.saveBank(owner,'Test Bank | 0123456789 | Courage Test');b.enable(owner);b.account(user);
+  f.store.set('billingAccount:'+user,{...b.account(user),trialEligible:false});
   await f.tools.handle(user,user,'/billing');
   await f.tools.handle(user,user,'',button(f,'500'));
   const invoice=b.invoices(user)[0];assert.equal(invoice.credits,30);assert.equal(invoice.amount,500);

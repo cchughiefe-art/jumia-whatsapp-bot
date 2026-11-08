@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { queueCancellation } from './cancellations.js';
 export const shipmentStatuses = { PENDING:'Pending', READY_TO_SHIP:'Ready to ship', SHIPPED:'Shipped', DELIVERED:'Delivered', FAILED:'Delivery failed', RETURNED:'Returned', CANCELED:'Cancelled' };
 export function observeShipment(store, shop, orderId, number, items, now=Date.now()) {
   if (!Array.isArray(items) || !items.length || items.some(item=>item.shopId?.toLowerCase()!==shop.id)) throw Error('Shipment items could not be verified for this shop');
@@ -13,7 +14,10 @@ export function observeShipment(store, shop, orderId, number, items, now=Date.no
     store.set(key,record);
     const watch=(store.get('shipmentWatches')||[]).find(w=>w.shopId===shop.id&&w.orderId===orderId&&w.owner===shop.owner&&w.expires>now);
     const destination=store.get('sellerAlert:'+shop.id)?.jid;
-    if(previous&&watch&&destination)store.queueNotification('shipment:'+shop.id+':'+orderId+':'+record.sequence,shop.id,{
+    const oldStates=previous?.history?.at(-1)?.states||[];
+    const newCancellation=states.some(item=>['CANCELED','CANCELLED'].includes(item.status)&&!oldStates.some(old=>old.id===item.id&&['CANCELED','CANCELLED'].includes(old.status)));
+    const cancellationHandled=newCancellation&&queueCancellation(store,shop,orderId,number,items,now);
+    if(previous&&watch&&destination&&!cancellationHandled)store.queueNotification('shipment:'+shop.id+':'+orderId+':'+record.sequence,shop.id,{
       owner:shop.owner,jid:destination,watchOrderId:orderId,text:'Shipment update · '+shop.name+'\nOrder '+number+'\n\n'+items.map(item=>[item.product?.name||item.product?.sellerSku||'Item',shipmentStatuses[item.status]||item.status||'Unknown',item.trackingNumber?'Tracking: '+item.trackingNumber:null].filter(Boolean).join(' · ')).join('\n'),photos:[]
     },now);
     return record;
@@ -26,3 +30,4 @@ export function shipmentDetails(record, items) {
   lines.push('\nRefresh checks Jumia again. Courier scan locations and delivery estimates are not supplied by this integration.');
   return lines.join('\n');
 }
+

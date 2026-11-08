@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 
 export const bundles = Object.freeze({ single: { name:'1 order', amount:20, credits:1 }, bundle: { name:'30 orders', amount:500, credits:30 }, sixty: { name:'60 orders', amount:1000, credits:60 } });
+export const freeTrialOrders = 20;
 const hash = value => createHash('sha256').update(value).digest('hex');
 const person = value => /^[1-9]\d{0,15}$/.test(value || '');
 export class Billing {
@@ -17,8 +18,32 @@ export class Billing {
   account(user) {
     user=String(user);if(!person(user))throw Error('Invalid billing account.');
     let a=this.store.get('billingAccount:'+user);
-    if(!a){a={mode:user!==this.owner&&this.store.get('billingSettings')?.enabled?'credits':'free',createdAt:this.now()};this.store.set('billingAccount:'+user,a);}
+    if(!a){a={mode:user===this.owner?'free':'credits',trialEligible:user!==this.owner,createdAt:this.now()};this.store.set('billingAccount:'+user,a);}
     return a;
+  }
+  startTrial(user) {
+    return this.store.transaction(()=>{
+      const a=this.account(user);
+      if(a.mode!=='credits'||(!a.trialEligible&&!a.trial))return a;
+      const shops=(this.store.get('sellerMembership:'+user)||[]).map(k=>this.store.get(k)).filter(s=>s?.owner===user);
+      if(!shops.length)return a;
+      const marker=value=>'billingTrialClaim:'+hash(value);
+      if(!a.trial){
+        const claimed=this.store.get(marker('user:'+user))||shops.some(s=>this.store.get(marker('shop:'+s.id.toLowerCase())));
+        a.trial={granted:claimed?0:freeTrialOrders,at:this.now()};a.trialEligible=false;
+        if(!claimed)this.store.db.prepare('INSERT INTO billing_credits(user,available) VALUES (?,?) ON CONFLICT(user) DO UPDATE SET available=available+excluded.available').run(user,freeTrialOrders);
+        this.store.set('billingAccount:'+user,a);
+        this.wake(user);
+      }
+      this.store.set(marker('user:'+user),true);
+      for(const shop of shops)this.store.set(marker('shop:'+shop.id.toLowerCase()),true);
+      return a;
+    });
+  }
+  trial(user) {
+    const a=this.account(user),w=this.balance(user),granted=a.trial?.granted||0;
+    const remaining=Math.max(0,granted-w.used),held=Math.min(w.held,remaining);
+    return {granted,available:Math.min(w.available,Math.max(0,remaining-held)),held,used:Math.min(granted,w.used),eligible:Boolean(a.trialEligible)};
   }
   balance(user) { this.account(user);return this.store.db.prepare('SELECT available,held,used FROM billing_credits WHERE user=?').get(user)||{available:0,held:0,used:0}; }
   usage(user,offset=0) {
@@ -103,9 +128,9 @@ export class Billing {
   begin(deliveryId) {
     const row=this.store.db.prepare('SELECT * FROM alert_deliveries WHERE id=?').get(deliveryId);
     if(!row)return {allowed:true};
-    const detail=JSON.parse(this.store.unseal(row.body)),a=this.account(row.owner),b=detail.billing;
+    const detail=JSON.parse(this.store.unseal(row.body)),a=this.startTrial(row.owner),b=detail.billing;
     // Do not charge old imports, status watches, untracked legacy queues or undated orders.
-    if(a.mode!=='credits'||!b?.orderId||!Number.isFinite(Date.parse(b.createdAt))||Date.parse(b.createdAt)<a.createdAt)return {allowed:true};
+    if(a.mode!=='credits'||b?.kind==='cancellation'||!b?.orderId||!Number.isFinite(Date.parse(b.createdAt))||Date.parse(b.createdAt)<a.createdAt)return {allowed:true};
     const key=hash(row.owner+':'+row.tenant+':'+b.orderId);
     return this.store.transaction(()=>{
       const usage=this.store.db.prepare('SELECT state FROM billing_order_usage WHERE id=?').get(key);
@@ -143,7 +168,8 @@ export class Billing {
     const level=b.available===0?'empty':'low';
     if(last.level===level&&this.now()-last.at<86400000)return;
     this.store.set('billingLow:'+user,{level,at:this.now()});
-    this.store.set('supportNotice:billing-low:'+user,{user,text:'Order credits: '+b.available+' available, '+b.held+' reserved for pending orders. '+(b.available===0?'New order alerts will wait for a manually approved top-up.':'Top up before your credits run out.')+' Your dashboard and order-management tools remain available. Open Billing.'});
+    const trial=this.trial(user);
+    this.store.set('supportNotice:billing-low:'+user,{user,text:(trial.granted?'Free trial: '+trial.available+' of '+trial.granted+' free order alerts remaining.\n':'')+'Order credits: '+b.available+' available, '+b.held+' reserved for pending orders. '+(b.available===0?'New order alerts will wait for a manually approved top-up.':'Top up before your credits run out.')+' Cancellation updates, your dashboard and order-management tools remain available. No automatic payment. Open Billing.'});
   }
   park(row) {
     const [channel,...rest]=row.id.split(':'),id=rest.join(':');

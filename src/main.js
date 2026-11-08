@@ -1,4 +1,5 @@
 import { BulkFulfillment } from './bulk-fulfillment.js';
+import { CancellationAlerts } from './cancellations.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Navigation } from './navigation.js';
 import { orderMightBelong, verifiedOrder, orderQueuePages } from './orders.js';
@@ -1326,7 +1327,11 @@ async function processTelegramUpdateBody(incoming) {
           }
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           try {
-            if (shopChoice) await telegramReply(message.chat.id, onboarding.choose(user, shopChoice[1], shopChoice[2] && Number(shopChoice[2])));
+            if (shopChoice) {
+              const result=onboarding.choose(user, shopChoice[1], shopChoice[2] && Number(shopChoice[2]));
+              await telegramReply(message.chat.id,result);
+              if(result.startsWith('Connection saved')){sellerTools.billing.startTrial(user);await sellerTools.menu(user,message.chat.id);}
+            }
             else {
               onboarding.begin(user);
               await telegramReply(message.chat.id, 'In this private chat, send /credentials CLIENT_ID REFRESH_TOKEN. I will delete the message before verifying it. Telegram receives the message first. Setup expires in 10 minutes.');
@@ -1635,6 +1640,7 @@ const sellerTools = new SellerTools({
   dashboard: sellerDashboard, begin: user => onboarding.begin(user), cancel:user=>onboarding.cancel(user), alerts: configureAccountAlerts
 });
 const bulkFulfillment=new BulkFulfillment({store,shops:user=>sellerTools.shops(user),getApi:sellerShopApi,writeError:user=>sellerTools.writeError(user),reply:telegramReply,providers:availableProviders,sendLabel:sendShippingLabel,record:(...args)=>sellerTools.record(...args)});
+const cancellationAlerts=new CancellationAlerts({store,getApi:sellerShopApi,shops:()=>store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%'").all().map(row=>store.get(row.k))});
 
 async function recoverWriteFeeds() {
   for(const row of store.db.prepare("SELECT id,body FROM write_operations WHERE state='accepted'").all()) {
@@ -1734,6 +1740,7 @@ async function tick() {
   if(telegramEnabled){
     service('telegramReplies',deliverTelegramReplies);service('feedReplies',deliverTelegramNotices);
     service('ownerAlerts',async()=>{if(wa.online)await deliverOrderNotices();});
+    service('cancellationAlerts',()=>cancellationAlerts.scan());
     service('sellerAlerts',scanSellerAlerts);service('sellerDelivery',deliverSellerNotifications);service('shipmentTracking',scanShipmentWatches);
     service('stockWatches',scanStockWatches);service('sellerTools',()=>sellerTools.tick());
   }else service('ownerAlerts',async()=>{if(wa.online)await monitor.deliver();});

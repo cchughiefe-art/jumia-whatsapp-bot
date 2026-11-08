@@ -1,4 +1,4 @@
-import { bundles } from './billing.js';
+import { bundles, freeTrialOrders } from './billing.js';
 const row=(text,action)=>[{text,callback_data:'tools:'+action}];
 const home=row('🏠 Dashboard','home');
 export class BillingUI {
@@ -6,11 +6,13 @@ export class BillingUI {
   async page(user,chat){
     const shops=await this.t.shops(user);
     if(shops.length&&!shops.some(s=>s.owner===user))return this.t.reply(chat,'Billing belongs to the shop owner. Your staff access does not require separate order credits.',[home]);
-    const a=this.b.account(user),w=this.b.balance(user),invoices=this.b.invoices(user);
-    return this.t.reply(chat,'💳 Order credits\n\n'+(a.mode==='free'?'Your existing free access is preserved. No order charges apply.':'Available: '+w.available+' orders\nReserved for pending alerts: '+w.held+'\nUsed: '+w.used+' orders')+
+    const a=this.b.startTrial(user),w=this.b.balance(user),trial=this.b.trial(user),invoices=this.b.invoices(user);
+    const trialText=a.mode==='credits'?(trial.granted?'Free trial: '+trial.available+' of '+trial.granted+' free order alerts remaining\nTrial alerts used: '+trial.used+'\nTrial alerts reserved: '+trial.held:trial.eligible?'Connect an eligible Jumia shop to activate '+freeTrialOrders+' free order alerts.':a.trial?'The one-time free trial has already been claimed.':'Standard order-credit account.')+'\nNo automatic payment. Cancellation updates are free.\n\n':'';
+    return this.t.reply(chat,'💳 Order credits\n\n'+trialText+(a.mode==='free'?'Your existing free access is preserved. No order charges apply.':'Available: '+w.available+' orders\nReserved for pending alerts: '+w.held+'\nUsed: '+w.used+' orders')+
       '\n\nNGN 20 for 1 order\nNGN 500 for 30 orders · save NGN 100\nNGN 1,000 for 60 orders · save NGN 200\nManual bank transfer only. Credits are added after the owner confirms receipt.\n\nOne credit covers a new unique order across both channels, retries and later status updates. Old imports are not charged. Reserved credits are not completed charges.\n\n'+
       (invoices.length?'Recent invoices\n'+invoices.slice(0,5).map(i=>i.id.slice(0,8)+' · NGN '+i.amount+' · '+i.credits+' orders · '+i.state).join('\n'):'No invoices yet.'),[
-      ...(a.mode==='credits'?Object.entries(bundles).map(([key,b])=>this.t.choice(user,'billingBuy',key,'NGN '+b.amount+' · '+b.credits+' order'+(b.credits===1?'':'s'))):[]),
+      ...(a.mode==='credits'&&this.t.store.get('billingSettings')?.enabled?Object.entries(bundles).map(([key,b])=>this.t.choice(user,'billingBuy',key,'NGN '+b.amount+' · '+b.credits+' order'+(b.credits===1?'':'s'))):[]),
+      ...(!shops.length?[row('Connect my shop','connect'),row('Try the free demo','demo')]:[]),
       ...invoices.slice(0,5).map(i=>this.t.choice(user,'billingInvoice',i.id,'Invoice '+i.id.slice(0,8)+' · '+i.state)),
       row('Order credit usage','billingUsage:0'),row('Invoice and receipt history','billingHistory:0'),...(user===this.t.owner?[row('Billing administration','billingAdmin')]:[]),row('Payment help','support'),home]);
   }
@@ -40,7 +42,7 @@ export class BillingUI {
     if(user!==this.t.owner)throw Error('Only the bot owner can open billing administration.');
     const s=this.t.store.get('billingSettings')||{},reviews=this.b.invoices(user,true);
     const paid=this.t.store.db.prepare("SELECT body FROM billing_invoices WHERE state='paid'").all().reduce((n,r)=>n+JSON.parse(this.t.store.unseal(r.body)).amount,0);
-    return this.t.reply(chat,'Billing administration\nNGN 20 per order · NGN 500 for 30 orders · NGN 1,000 for 60 orders\nAutomatic checkout: off\nNew-seller credits billing: '+(s.enabled?'enabled':'not enabled')+
+    return this.t.reply(chat,'Billing administration\nFree trial: '+freeTrialOrders+' order alerts per new vendor\nNGN 20 per order · NGN 500 for 30 orders · NGN 1,000 for 60 orders\nAutomatic checkout: off\nNew-seller credits billing: '+(s.enabled?'enabled':'not enabled')+
       '\nExisting free accounts stay free.\n\n'+(s.number?'Receiving account\n'+s.bank+'\n'+s.number+'\n'+s.name:'Receiving bank details are not configured. New charges cannot be enabled yet.')+
       '\n\nConfirmed payments: NGN '+paid+'\nPayments awaiting review: '+this.t.store.db.prepare("SELECT COUNT(*) n FROM billing_invoices WHERE state='review'").get().n+
       '\nConfirm actual money received before approving. One bank reference can credit only one invoice.',[

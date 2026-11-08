@@ -1,7 +1,8 @@
 // Live-data deletion is separate from disconnect. Audit and backup retention is disclosed to the user.
 export function eraseSeller(store, user) {
-  const credits=store.db.prepare('SELECT available,held FROM billing_credits WHERE user=?').get(user);
-  if(credits && credits.available+credits.held>0)throw Error('Your account still has order credits or reserved alerts. Contact support to resolve the balance before deleting your account.');
+  const credits=store.db.prepare('SELECT available,held,used FROM billing_credits WHERE user=?').get(user);
+  const freeRemaining=Math.max(0,(store.get('billingAccount:'+user)?.trial?.granted||0)-(credits?.used||0));
+  if(credits && credits.available+credits.held>freeRemaining)throw Error('Your account still has order credits or reserved alerts. Contact support to resolve the balance before deleting your account.');
   const owned = store.db
     .prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%'")
     .all()
@@ -60,7 +61,7 @@ export function eraseSeller(store, user) {
       )
         store.remove(k);
       else if (
-        ["sellerAlert:", "shipment:", "dropoff:", "sellerAlertSent:", "sellerOrderDiscovery:", "sellerOrderTelegram:"].some(
+        ["sellerAlert:", "shipment:", "dropoff:", "sellerAlertSent:", "sellerOrderDiscovery:", "sellerOrderTelegram:", "cancelledAlert:", "cancellationDone:"].some(
           (prefix) =>
             [...ownedIds].some(
               (id) => k === prefix + id || k.startsWith(prefix + id + ":"),

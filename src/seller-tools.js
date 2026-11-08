@@ -4,7 +4,7 @@ import { ProductManager } from './product-manager.js';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { arrangeLabels } from './label-layouts.js';
 import { apiDate } from './jumia.js';
-import { Billing } from './billing.js';
+import { Billing, freeTrialOrders } from './billing.js';
 import { BillingUI } from './billing-ui.js';
 
 const digest = text => createHash('sha256').update(text).digest('hex');
@@ -101,10 +101,14 @@ export class SellerTools {
   async menu(user, chat) {
     this.flows.delete(user);
     const shops = await this.shops(user);
-    if (!shops.length) return this.reply(chat, '🏪 Welcome to your seller dashboard\n\nConnect your first Jumia shop to manage orders and products here.', [
-      row('🔗 Connect my shop', 'connect'), row('👀 Try the demo', 'demo'), row('💬 Get help', 'support')
+    if (!shops.length) return this.reply(chat, '🏪 Welcome to your seller dashboard\n\nConnect your first Jumia shop to manage orders and products here.\n\nNew vendors get '+freeTrialOrders+' free order alerts after connecting an eligible shop. One order covers Telegram and WhatsApp together. No payment needed to test.\n\n1. Try the sample demo\n2. Connect your Jumia shop\n3. Optionally link WhatsApp\n\nThe demo uses sample data and does not change your store.', [
+      row('👀 Try the free demo', 'demo'), row('🔗 Connect my shop', 'connect'), row('💳 Free trial and pricing', 'billing'), row('💬 Get help', 'support')
     ]);
     const owned = shops.filter(shop => shop.owner === user);
+    const account=owned.length?this.billing.startTrial(user):undefined;
+    const trial=owned.length?this.billing.trial(user):undefined;
+    const wallet=owned.length?this.billing.balance(user):undefined;
+    const credits=account?.mode==='credits'?'\n'+(trial.granted?'Free trial: '+trial.available+'/'+trial.granted+' free order alerts left'+(trial.held?' · '+trial.held+' reserved':''):trial.eligible?'Free trial starts after connecting an eligible shop.':account.trial?'Free trial already claimed.':'Standard order-credit account.')+'\nTotal order credits: '+wallet.available+' available'+(wallet.available===0?' · top-up needed for new alerts':'')+'\nCancellation updates are free. No automatic payments.':'';
     const name = shops.length === 1 ? shops[0].name : shops.length + ' connected shops';
     const role = owned.length === shops.length ? 'Shop owner' : owned.length ? 'Owner and staff access' : shops.every(shop => shop.staff?.[user] === 'viewer') ? 'View-only access' : 'Packing staff access';
     const alerts = owned.length ? '\nWhatsApp alerts: ' + ((this.store.get('sellerAlert:account:' + user)?.jid || (user === this.owner && this.config.ownerPhone)) ? (this.wa?.online ? 'Connected' : 'Connection needs attention') : 'Not linked yet') : '';
@@ -114,7 +118,8 @@ export class SellerTools {
     }).length;
     const checks = owned.length ? '\nOrder checks: ' + recent + '/' + owned.length + ' shops checked recently' + (recent < owned.length ? ' · needs attention' : '') : '';
     const telegram = owned.length ? '\nTelegram alerts: ' + this.store.db.prepare("SELECT COUNT(*) count FROM telegram_replies WHERE tenant=? AND state='pending'").get(user).count + ' messages waiting' : '';
-    return this.reply(chat, '🏪 Seller Dashboard\n' + name + '\n' + role + checks + telegram + alerts + '\n\nWhat would you like to do?', [
+    const setup=owned.length&&!this.store.get('sellerAlert:account:'+user)?.jid&&user!==this.owner?'\n\nTelegram alerts are ready. Next: Settings → WhatsApp alerts to link your number.':'';
+    return this.reply(chat, '🏪 Seller Dashboard\n' + name + '\n' + role + credits + checks + telegram + alerts + setup + '\n\nWhat would you like to do?', [
       [...row('⏳ Pending', 'pending'), ...row('🚚 Ready to ship', 'ready')],
       [...row('📦 Orders', 'orderMenu'), ...row('🛍 Products', 'catalog')],
       [...row('🖨 Shipping labels', 'labels'), ...row('📋 Activity', 'history')],
@@ -506,7 +511,7 @@ export class SellerTools {
       else if (operation === 'settings') await this.settings(user, chat);
       else if (operation === 'alertHistory') await this.alertHistory(user, chat, /^\d{1,5}$/.test(key || '') ? Number(key) : 0);
       else if (operation === 'privacy') {
-        await this.reply(chat,'Privacy and live-data deletion\nDisconnect removes a shop connection. Delete account also removes your live bot drafts, cached labels, alerts and memberships. It does not delete Jumia listings or orders. Resolve any remaining order-credit balance before deletion. Live billing records are removed; hashed payment-reference markers remain to prevent duplicate credit. Security audit records are retained for 180 days; backup snapshots expire separately after 14 automatic snapshots. Previously sent Telegram/WhatsApp messages cannot be recalled by this deletion.',[...(user!==this.owner?[this.choice(user,'eraseAccount',{},'Delete my live bot account')]:[]),home]);
+        await this.reply(chat,'Privacy and live-data deletion\nDisconnect removes a shop connection. Delete account also removes your live bot drafts, cached labels, alerts and memberships. It does not delete Jumia listings or orders. Resolve any remaining paid order-credit balance before deletion; unused free trial credits are forfeited. Live billing records are removed; hashed payment-reference and trial-claim markers remain to prevent duplicate credit or repeated trials. Security audit records are retained for 180 days; backup snapshots expire separately after 14 automatic snapshots. Previously sent Telegram/WhatsApp messages cannot be recalled by this deletion.',[...(user!==this.owner?[this.choice(user,'eraseAccount',{},'Delete my live bot account')]:[]),home]);
       } else if (operation === 'eraseAccount') {
         const link=this.links.get(key);if(user===this.owner||!link||link.user!==user||link.kind!=='eraseAccount'||link.expires<=Date.now())throw Error('Deletion link expired.');
         const code=this.store.stage(user,{kind:'eraseAccount'});
