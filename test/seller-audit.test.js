@@ -739,3 +739,33 @@ test('failed WhatsApp sends do not create a challenge or replace the verified nu
   assert.equal(h.app.store.get(key).challenge,undefined);
   assert.equal(h.app.store.get(key).jid,'2348111111111@s.whatsapp.net');
 });
+
+test('verified owner WhatsApp links legacy shops and shipment following repairs existing connections', async t => {
+  const h=harness(t); h.connect(shopA,'Legacy shop',owner);
+  const shopKey='sellerShop:'+shopA;
+  h.app.store.set(shopKey,{...h.app.store.get(shopKey),legacy:true});
+  await h.app.configureAccountAlerts(owner,owner,'alertSet','2348111111111');
+  const code=h.sent[0].text.match(/\b\d{6}\b/)[0];
+  await h.app.configureAccountAlerts(owner,owner,'alertVerify',code);
+  assert.equal(h.app.store.get('sellerAlert:'+shopA).jid,'2348111111111@s.whatsapp.net');
+  assert.ok(!h.app.store.get('sellerAlertShops').includes(shopA),'legacy order monitor must not be duplicated');
+  h.app.store.remove('sellerAlert:'+shopA); // Existing deployment before this repair.
+  let status='READY_TO_SHIP';
+  h.setHandler(url=>{
+    assert.equal(url.pathname,'/orders/items');
+    return Response.json({orderId,items:[{id:itemId,shopId:shopA,status,trackingNumber:'DS-TEST',product:{name:'Glass'}}]});
+  });
+  h.app.sellerOrderLinks.set('watch-test',{user:owner,shopId:shopA,orderId,number:'123',expires:Date.now()+60000});
+  await h.app.sellerDashboard(owner,owner,'seller:watch:watch-test');
+  assert.equal(h.app.store.get('shipmentWatches').length,1);
+  assert.match(textReplies(h),/WhatsApp shipment updates: enabled/);
+  status='SHIPPED';
+  await h.app.scanShipmentWatches();
+  await h.app.deliverSellerNotifications();
+  assert.ok(h.sent.some(s=>s.jid==='2348111111111@s.whatsapp.net'&&/Shipment update.*Legacy shop/s.test(s.text)));
+  await h.app.configureAccountAlerts(owner,owner,'alertSet','off');
+  assert.equal(h.app.store.get('sellerAlert:'+shopA),undefined);
+  status='DELIVERED'; const before=h.sent.length;
+  await h.app.scanShipmentWatches();await h.app.deliverSellerNotifications();
+  assert.equal(h.sent.length,before);
+});

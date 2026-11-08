@@ -726,7 +726,7 @@ async function configureAccountAlerts(user, chat, operation, input) {
     const setting = store.get('sellerAlert:' + account.id);
     store.transaction(() => {
       const owned = (store.get('sellerMembership:' + user) || []).map(key => store.get(key))
-        .filter(shop => shop?.owner === user && !shop.legacy);
+        .filter(shop => shop?.owner === user);
       const active = new Set(store.get('sellerAlertShops') || []);
       active.delete(account.id);
       if (user === telegramOwner && (setting?.jid || (operation === 'alertSet' && input === 'off'))) {
@@ -743,7 +743,7 @@ async function configureAccountAlerts(user, chat, operation, input) {
         } else if (setting?.jid) {
           const prior = store.get('sellerAlert:' + shop.id);
           if (prior?.jid !== setting.jid) store.set('sellerAlert:' + shop.id, { jid: setting.jid, cursor: setting.cursor, enabledAt: setting.cursor });
-          active.add(shop.id);
+          if (!shop.legacy) active.add(shop.id);
         }
       }
       store.set('sellerAlertShops', [...active]);
@@ -760,10 +760,10 @@ async function scanSellerAlerts() {
     const active = new Set(store.get('sellerAlertShops') || []);
     for (const key of store.get('sellerMembership:' + user) || []) {
       const shop = store.get(key);
-      if (shop?.owner !== user || shop.legacy) continue;
+      if (shop?.owner !== user) continue;
       const prior = store.get('sellerAlert:' + shop.id);
       if (prior?.jid !== setting.jid) store.set('sellerAlert:' + shop.id, { jid: setting.jid, cursor: setting.cursor, enabledAt: setting.cursor });
-      active.add(shop.id);
+      if (!shop.legacy) active.add(shop.id);
     }
     store.set('sellerAlertShops', [...active]);
   }
@@ -1003,6 +1003,11 @@ async function sellerDashboard(user, chat, action, args = []) {
     const { items } = await sellerApi.items(selection.orderId);
     if (!Array.isArray(items) || !items.length || items.some(item => item.shopId?.toLowerCase() !== shop.id)) {
       throw new Error('Order items could not be verified for this shop');
+    }
+    // Repair pre-existing shop links from the owner's verified account destination.
+    const accountAlert = store.get('sellerAlert:account:' + shop.owner);
+    if (accountAlert?.jid && store.get('sellerAlert:' + shop.id)?.jid !== accountAlert.jid) {
+      store.set('sellerAlert:' + shop.id, { jid: accountAlert.jid, cursor: accountAlert.cursor, enabledAt: accountAlert.cursor });
     }
     const record = observeShipment(store, shop, selection.orderId, selection.number, items);
     let watches = (store.get('shipmentWatches') || []).filter(w => w.expires > Date.now());
