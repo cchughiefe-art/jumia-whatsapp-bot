@@ -38,6 +38,7 @@ export function eraseSeller(store, user) {
       );
     }
     for (const { k } of store.db.prepare("SELECT k FROM kv").all()) {
+      if(k.startsWith("bulk:"+user+":")){store.remove(k);continue;}
       if(k.startsWith("staff:")){store.set(k,(store.get(k)||[]).filter(member=>member.id!==user));continue;}
       if (
         [

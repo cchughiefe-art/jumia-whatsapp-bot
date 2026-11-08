@@ -46,3 +46,15 @@ Shop owners can choose Follow on WhatsApp after linking a verified WhatsApp dest
 Jumia contract references: https://vendorcenter.jumia.com/api-docs/ and https://file.jumia-global.com.cn/jumia/rich_text/d96d2019-7df2-4b86-b340-8327198efa06.pdf (Get All Orders status filters, updated-date window, and Get Order Items trackingNumber). These views make read-only Jumia calls; no shipped or delivered status is written by the bot.
 
 Version 2 adds Settings → Operations needing review and Privacy and delete account. See [runtime/recovery and data-retention rules](REBUILD-V2.md).
+
+## Select all pending orders / bulk fulfilment
+
+Open Orders → Pending → Select all pending · Bulk fulfilment. The bot reloads eligible pending dropship orders across API pages in the shop's 89-day updated window and initially selects all of them. Toggle individual orders, Select all, or Deselect all; review up to 100 eligible orders per batch. Larger selections are refused before any write rather than silently truncated.
+
+Choose a shared drop-off centre for unpacked items. Already packed items retain their existing centres. Centres requiring caller-supplied tracking codes need individual processing. If no centre is shared by all selected unpacked items, reduce the selection. Shipment-provider lookups are split into bounded read-only chunks.
+
+After physically packing the selected items, confirm the latest preview once. The bot rechecks access, item states and centre eligibility for each order, packs that order's items separately, verifies tracking numbers, marks eligible items Ready to Ship, and verifies the result. It never marks orders Shipped, combines different customer orders in a package, or automatically replays timed-out mutations. Each selected order has a persisted result; a failed order does not stop another. Interrupted batches are not automatically resumed with writes: inspect their saved results and refresh affected orders before starting another batch.
+
+The results screen offers Download labels for ready orders. Each label must match the selected package tracking numbers; PDFs remain separate and may be arranged on A4 through Shipping labels. Partial label failures are reported. Bulk selection expires after 20 minutes; confirmations are tied to the latest preview and cannot be reused. Owners and packing staff can use this flow; viewers cannot. New orders arriving after the selection snapshot are not automatically included.
+
+Completed bulk reports are retained for 30 days. Interrupted running checkpoints remain available for review until account deletion; they are never automatically replayed. The existing shipping-label cache keeps up to ten PDFs, while bulk download sends every verified package label separately.

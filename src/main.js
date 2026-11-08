@@ -1,3 +1,4 @@
+import { BulkFulfillment } from './bulk-fulfillment.js';
 import { orderMightBelong, verifiedOrder } from './orders.js';
 import { uploadSnapshot } from './backup-transport.js';
 import { TenantExecutor, Supervisor } from './runtime.js';
@@ -1052,7 +1053,7 @@ async function sellerDashboard(user, chat, action, args = []) {
   }
   for (const [token,link] of sellerOrderPages) if(link.expires<=end)sellerOrderPages.delete(token);
   while(sellerOrderPages.size>1000)sellerOrderPages.delete(sellerOrderPages.keys().next().value);
-  return telegramReply(chat, shop.name + '\n' + (shipmentStatuses[status] || 'Recent orders') + '\n' + (shipping ? 'Updated in the last 89 days' : 'Created in the last 7 days') + '\nPage ' + (offset/10+1) + '\n\n' + (buttons.length ? 'Tap an order for items, tracking numbers and status history.' : 'No shop-verified orders found in this period.'), [...buttons, ...(pagination.length ? [pagination] : []), orderButton('Refresh orders','seller:orders:'+shop.id+(status?':'+status:'')), orderButton('Order sections','tools:orderMenu'), ...back]);
+  return telegramReply(chat, shop.name + '\n' + (shipmentStatuses[status] || 'Recent orders') + '\n' + (shipping ? 'Updated in the last 89 days' : 'Created in the last 7 days') + '\nPage ' + (offset/10+1) + '\n\n' + (buttons.length ? 'Tap an order for items, tracking numbers and status history.' : 'No shop-verified orders found in this period.'), [...(status==='PENDING'&&orders.length&&role!=='viewer'?[orderButton('✅ Select all pending · Bulk fulfilment','bulk:start:'+shop.id)]:[]), ...buttons, ...(pagination.length ? [pagination] : []), orderButton('Refresh orders','seller:orders:'+shop.id+(status?':'+status:'')), orderButton('Order sections','tools:orderMenu'), ...back]);
 }
 
 const telegramWorkers = new TenantExecutor({concurrency:4,capacity:200});
@@ -1072,6 +1073,12 @@ async function processTelegramUpdate(incoming) {
         const owner = user === telegramOwner;
         const input = callback ? '' : message.text?.trim() || '';
         if (await sellerTools.handle(user, message.chat.id, input, callback?.data || '', callback?.id, update.update_id)) continue;
+        if(callback?.data?.startsWith('bulk:')){
+          if(!store.acceptMessage('telegram:'+update.update_id))continue;
+          await telegram('answerCallbackQuery',{callback_query_id:callback.id}).catch(()=>{});
+          try{await bulkFulfillment.handle(user,message.chat.id,callback.data);}catch(error){await telegramReply(message.chat.id,String(error.message).slice(0,500));}
+          continue;
+        }
         if (owner && input === '/shop_id') {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
           try {
@@ -1457,6 +1464,8 @@ const sellerTools = new SellerTools({
   getApi: sellerShopApi, stock: readGlobalStock, photo: catalogPhoto,
   dashboard: sellerDashboard, begin: user => onboarding.begin(user), cancel:user=>onboarding.cancel(user), alerts: configureAccountAlerts
 });
+const bulkFulfillment=new BulkFulfillment({store,shops:user=>sellerTools.shops(user),getApi:sellerShopApi,writeError:user=>sellerTools.writeError(user),reply:telegramReply,providers:availableProviders,sendLabel:sendShippingLabel,record:(...args)=>sellerTools.record(...args)});
+
 async function recoverWriteFeeds() {
   for(const row of store.db.prepare("SELECT id,body FROM write_operations WHERE state='accepted'").all()) {
     const event=JSON.parse(store.unseal(row.body)),id=event.result?.feedId;

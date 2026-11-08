@@ -1,3 +1,4 @@
+import { BulkFulfillment } from '../src/bulk-fulfillment.js';
 import { orderMightBelong, verifiedOrder } from '../src/orders.js';
 import { uploadSnapshot } from '../src/backup-transport.js';
 import { TenantExecutor, Supervisor } from '../src/runtime.js';
@@ -64,7 +65,7 @@ function harness(t, realLimiter = false) {
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
   }
   context = vm.createContext({
-    orderMightBelong, verifiedOrder, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
+    BulkFulfillment, orderMightBelong, verifiedOrder, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
     resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
     fetch: fetcher, delay: async () => {}, WhatsApp: WA,
     console: { error: (...args) => logs.push(args), log: () => {} },
@@ -706,4 +707,13 @@ test('a feed accepted before a crash is recovered from the ledger without submit
   assert.equal(h.app.store.get('toolFeed:'+feedId).target,7);
   assert.equal(h.app.store.db.prepare('SELECT state FROM write_operations WHERE id=?').get(operation).state,'tracked');
   assert.equal(h.calls.length,0);
+});
+
+test('pending order queues offer bulk selection to owners but not viewers',async t=>{
+ const h=harness(t);h.connect(shopA,'Shop A');h.setHandler(()=>Response.json({orders:[{id:orderId,number:'123',shopId:shopA,status:'PENDING'}]}));
+ await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':PENDING');
+ assert.ok(h.replies.at(-1).body.reply_markup.inline_keyboard.flat().some(b=>b.callback_data==='bulk:start:'+shopA));
+ h.app.store.set('sellerShop:'+shopA,{...h.app.store.get('sellerShop:'+shopA),staff:{[other]:'viewer'}});h.app.store.set('sellerMembership:'+other,['sellerShop:'+shopA]);
+ await h.app.sellerDashboard(other,other,'seller:orders:'+shopA+':PENDING');
+ assert.ok(!h.replies.at(-1).body.reply_markup.inline_keyboard.flat().some(b=>b.callback_data.startsWith('bulk:')));
 });
