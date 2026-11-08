@@ -58,3 +58,9 @@ After physically packing the selected items, confirm the latest preview once. Th
 The results screen offers Download labels for ready orders. Each label must match the selected package tracking numbers; PDFs remain separate and may be arranged on A4 through Shipping labels. Partial label failures are reported. Bulk selection expires after 20 minutes; confirmations are tied to the latest preview and cannot be reused. Owners and packing staff can use this flow; viewers cannot. New orders arriving after the selection snapshot are not automatically included.
 
 Completed bulk reports are retained for 30 days. Interrupted running checkpoints remain available for review until account deletion; they are never automatically replayed. The existing shipping-label cache keeps up to ten PDFs, while bulk download sends every verified package label separately.
+
+# Order queues
+
+The Orders screen opens a combined active queue for Pending, Ready to Ship and Shipped. Each queue also exposes direct status filters for Pending, Ready to Ship, Shipped, Delivered, Failed, Cancelled and Returned, plus All statuses. Mixed-status orders are checked against shop-scoped items before inclusion.
+
+Lists show ten orders per page. Next/Previous preserve the shop, status filter and query end time. Older/Newer orders move between contiguous 89-day update windows so earlier history remains accessible within the API's maximum per-request date span. The period is shown explicitly; an empty period still offers older history. Refresh retains an older selected period. Item and pagination links are user-bound and expire after five minutes; current shop access is checked again on every request. Bulk fulfilment is offered only on the current Pending period, preserving its existing selection scope.

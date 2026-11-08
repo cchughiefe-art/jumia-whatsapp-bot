@@ -139,11 +139,12 @@ export class SellerTools {
     return this.reply(chat,shop.name+'\nUnconfirmed '+event.path+'\nRefresh the affected order to inspect packing/tracking before resubmitting. No write has been repeated.',[this.choice(user,'resolveOperation',{id},'Mark operation reviewed'),home]);
   }
   async orderMenu(user, chat) {
-    return this.reply(chat, '📦 Orders\n\nChoose a queue. If you have multiple shops, choose the shop next.', [
+    return this.reply(chat, '📦 Orders\n\nActive orders combines Pending, Ready to Ship and Shipped. Choose a status below to filter. Next page shows the rest; Older orders opens earlier history.', [
+      row('📋 All active orders', 'orders'),
       [...row('⏳ Pending', 'pending'), ...row('🚚 Ready to ship', 'ready')],
-      [...row('📦 Shipped', 'shipped'), ...row('✅ Delivered', 'delivered')],
-      [...row('⚠️ Delivery failed', 'failed'), ...row('↩️ Returned', 'returned')],
-      row('All recent orders', 'orders'), home
+      row('📦 Shipped', 'shipped'),
+      [...row('✅ Delivered', 'delivered'), ...row('⚠️ Failed', 'failed')],
+      [...row('❌ Cancelled', 'cancelled'), ...row('↩️ Returned', 'returned')], home
     ]);
   }
   async pickShop(user, chat, kind, ownedOnly = false) {
@@ -154,7 +155,7 @@ export class SellerTools {
   }
   async openShop(user, chat, kind, shop) {
     if (kind === 'catalog') return this.catalog.menu(user, chat, shop);
-    if (['orders','pending','ready','shipped','delivered','failed','returned'].includes(kind)) return this.dashboard(user, chat, 'seller:orders:' + shop.id + (kind === 'orders' ? '' : ':' + ({pending:'PENDING',ready:'READY_TO_SHIP',shipped:'SHIPPED',delivered:'DELIVERED',failed:'FAILED',returned:'RETURNED'}[kind])));
+    if (['orders','pending','ready','shipped','delivered','failed','cancelled','returned'].includes(kind)) return this.dashboard(user, chat, 'seller:orders:' + shop.id + (kind === 'orders' ? '' : ':' + ({pending:'PENDING',ready:'READY_TO_SHIP',shipped:'SHIPPED',delivered:'DELIVERED',failed:'FAILED',cancelled:'CANCELED',returned:'RETURNED'}[kind])));
     if (kind === 'search') {
       this.flows.set(user, { kind: 'search', shopId: shop.id, expires: Date.now() + 600000 });
       return this.reply(chat, shop.name + '\nSend a product name or seller SKU.', [home]);
@@ -489,7 +490,7 @@ export class SellerTools {
       else if (operation === 'connect') {
         this.begin(user);
         await this.reply(chat, 'Connect Jumia\nOpen Vendor Center API settings and copy your Client ID and Refresh Token.\n\nSend /credentials CLIENT_ID REFRESH_TOKEN here. The message is deleted before verification. Setup expires in 10 minutes.', [home]);
-      } else if (['catalog', 'search', 'orders', 'pending', 'ready', 'shipped', 'delivered', 'failed', 'returned'].includes(operation) && !key) await this.pickShop(user, chat, operation);
+      } else if (['catalog', 'search', 'orders', 'pending', 'ready', 'shipped', 'delivered', 'failed', 'cancelled', 'returned'].includes(operation) && !key) await this.pickShop(user, chat, operation);
       else if (['staff', 'disconnect', 'dropoff'].includes(operation) && !key) await this.pickShop(user, chat, operation, true);
       else if (operation === 'whatsapp') {
         this.flows.set(user, { kind: 'whatsapp', expires: Date.now() + 300000 });
@@ -529,7 +530,7 @@ export class SellerTools {
         const link = this.links.get(key);
         if (!link || link.user !== user || link.kind !== operation || link.expires <= Date.now()) throw new Error('This button expired. Open Seller tools again.');
         const value = link.value;
-        if (['catalog', 'search', 'orders', 'pending', 'ready', 'shipped', 'delivered', 'failed', 'returned', 'staff', 'disconnect', 'dropoff'].includes(operation)) {
+        if (['catalog', 'search', 'orders', 'pending', 'ready', 'shipped', 'delivered', 'failed', 'cancelled', 'returned', 'staff', 'disconnect', 'dropoff'].includes(operation)) {
           const shop = (await this.shops(user)).find(shop => shop.id === value && (!['staff', 'disconnect', 'dropoff'].includes(operation) || shop.owner === user));
           if (!shop) throw new Error('This shop is not available to your account.');
           await this.openShop(user, chat, operation, shop);

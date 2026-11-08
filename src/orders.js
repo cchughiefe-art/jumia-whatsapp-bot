@@ -16,12 +16,14 @@ export function orderMightBelong(order, shopId) {
 export async function verifiedOrder(api, order, shopId, status) {
   if (!orderMightBelong(order, shopId)) return null;
   const current = normalized(order.status);
+  const wanted = status ? status.split(',').map(normalized) : [];
+  const matches = value => !wanted.length || wanted.includes(normalized(value));
   let items;
   if (
     !order.shopId ||
     !current ||
     order.hasMultipleStatus ||
-    (status && current !== status)
+    !matches(current)
   ) {
     ({ items } = await api.items(order.id));
     if (
@@ -30,9 +32,9 @@ export async function verifiedOrder(api, order, shopId, status) {
       items.some((item) => item.shopId?.toLowerCase() !== shopId.toLowerCase())
     )
       throw Error("Order ownership could not be verified");
-    if (status && !items.some((item) => normalized(item.status) === status))
+    if (!items.some((item) => matches(item.status)))
       return null;
-  } else if (status && current !== status) return null;
+  } else if (!matches(current)) return null;
   const states = items
     ? [...new Set(items.map((item) => normalized(item.status)).filter(Boolean))]
     : [current];

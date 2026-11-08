@@ -897,3 +897,47 @@ test('current-day pending scan catches a missed order independently of an advanc
   assert.equal(h.sent.filter(s=>s.text.includes('1386839726')).length,1);
   assert.equal(h.replies.filter(r=>r.method==='sendMessage'&&r.body.text.includes('1386839726')).length,1);
 });
+
+test('default order view combines all active statuses and exposes delivered failed cancelled filters',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  const statuses=['PENDING','READY_TO_SHIP','SHIPPED','DELIVERED'];
+  const orders=statuses.map((status,i)=>({id:'aaaaaaa'+i+'-1111-1111-1111-111111111111',number:'ACTIVE-'+i,shopId:shopA,status}));
+  h.setHandler(url=>{
+    if(url.pathname==='/orders'){
+      assert.equal(url.searchParams.get('status'),'PENDING,READY_TO_SHIP,SHIPPED');
+      return Response.json({orders});
+    }
+    const order=orders.find(o=>o.id===url.searchParams.get('orderId'));
+    return Response.json({orderId:order.id,items:[item(shopA,{status:order.status})]});
+  });
+  await h.app.sellerDashboard(user,user,'seller:orders:'+shopA);
+  const body=h.replies.at(-1).body,buttons=body.reply_markup.inline_keyboard.flat();
+  const listings=buttons.filter(b=>b.callback_data.startsWith('seller:item:'));
+  assert.equal(listings.length,3);assert.match(body.text,/Active orders/);
+  assert.ok(listings.some(b=>b.text.includes('Pending')));
+  assert.ok(listings.some(b=>b.text.includes('Ready to ship')));
+  assert.ok(listings.some(b=>b.text.includes('Shipped')));
+  for(const status of ['DELIVERED','FAILED','CANCELED'])assert.ok(buttons.some(b=>b.callback_data==='seller:orders:'+shopA+':'+status));
+  assert.ok(buttons.every(b=>Buffer.byteLength(b.callback_data)<=64));
+});
+
+test('older order history and refresh preserve the status and date window with no bulk scope mismatch',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const queries=[];
+  h.setHandler(url=>{queries.push(url.searchParams);return Response.json({orders:[]});});
+  await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':CANCELED');
+  let body=h.replies.at(-1).body;
+  const older=body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Older orders').callback_data;
+  await h.app.sellerDashboard(other,other,older);
+  assert.match(h.replies.at(-1).body.text,/expired/);
+  await h.app.sellerDashboard(user,user,older);
+  body=h.replies.at(-1).body;
+  assert.match(body.text,/Cancelled/);assert.ok(body.reply_markup.inline_keyboard.flat().some(b=>b.text==='Newer orders'));
+  assert.equal(queries[1].get('status'),'CANCELED');
+  const parse=value=>Date.parse(value.replace(' ','T')+'+01:00');
+  assert.equal(parse(queries[1].get('updatedBefore')),parse(queries[0].get('updatedAfter'))-1000);
+  const refresh=body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Refresh orders').callback_data;
+  await h.app.sellerDashboard(user,user,refresh);
+  assert.equal(queries[2].get('updatedBefore'),queries[1].get('updatedBefore'));
+  assert.equal(queries[2].get('updatedAfter'),queries[1].get('updatedAfter'));
+  assert.equal(queries[2].get('status'),'CANCELED');
+});

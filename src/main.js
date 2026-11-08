@@ -954,7 +954,7 @@ async function sellerDashboard(user, chat, action, args = []) {
   const [, operation, key, argument] = action.split(':');
   const selection = ['item', 'fulfill', 'watch', 'unwatch'].includes(operation) ? sellerOrderLinks.get(key) : undefined;
   if (['item', 'fulfill', 'watch', 'unwatch'].includes(operation) && (!selection || selection.user !== user || selection.expires <= Date.now())) {
-    return telegramReply(chat, 'This order link expired. Open Recent orders again.');
+    return telegramReply(chat, 'This order link expired. Open Orders again.');
   }
   const stockLink = operation === 'confirmStock' ? sellerStockDrafts.get(user) :
     operation === 'stockStatus' ? store.get('sellerFeed:' + key) : undefined;
@@ -1111,15 +1111,17 @@ async function sellerDashboard(user, chat, action, args = []) {
         ...(role !== 'viewer' && pendingUnpacked(items).length ? [scopedButton('Choose drop-off centre', 'pack:' + selection.orderId)] : []),
         ...(role !== 'viewer' && items.some(item => item.status === 'PENDING' && item.trackingNumber) ? [scopedButton('Mark Ready to Ship', 'ready:' + selection.orderId)] : []),
         ...(role !== 'viewer' && items.some(item => item.status === 'READY_TO_SHIP' && item.trackingNumber) ? [scopedButton('Get shipping label', 'label:' + selection.orderId)] : []),
-        orderButton('Recent orders', 'seller:orders:' + shop.id), ...back
+        orderButton('Active orders', 'seller:orders:' + shop.id), ...back
       ]);
   }
   const end = Date.now();
   const orders = [];
-  const status = pageSelection?.status || (Object.hasOwn(shipmentStatuses, argument) ? argument : undefined);
+  const filter = pageSelection?.filter || (Object.hasOwn(shipmentStatuses, argument) || ['ACTIVE','ALL'].includes(argument) ? argument : 'ACTIVE');
+  const status = filter === 'ACTIVE' ? 'PENDING,READY_TO_SHIP,SHIPPED' : filter === 'ALL' ? undefined : filter;
   const offset = pageSelection?.offset || 0;
-  const shipping = Boolean(status);
-  const dates = shipping ? {updatedAfter:apiDate(end-89*86400000),updatedBefore:apiDate(end)} : {createdAfter:apiDate(end-7*86400000),createdBefore:apiDate(end)};
+  const windowEnd = Math.min(pageSelection?.end || end, end);
+  const windowStart = windowEnd - 89 * 86400000;
+  const dates = {updatedAfter:apiDate(windowStart),updatedBefore:apiDate(windowEnd)};
   for await (const page of sellerApi.orders({ size: 25, sort: 'DESC', status, ...dates })) {
     for (const order of page) {
       if (!orderIdPattern.test(order.id)) continue;
@@ -1135,18 +1137,35 @@ async function sellerDashboard(user, chat, action, args = []) {
     const token = randomUUID();
     const number = order.number || order.id;
     sellerOrderLinks.set(token, { user, shopId: shop.id, orderId: order.id, number, expires: end + 300000 });
-    return orderButton('Order ' + number + ' · ' + (order.status || 'Unknown'), 'seller:item:' + token);
+    return orderButton('Order ' + number + ' · ' + (shipmentStatuses[order.status] || order.status || 'Unknown'), 'seller:item:' + token);
   });
   while (sellerOrderLinks.size > 1000) sellerOrderLinks.delete(sellerOrderLinks.keys().next().value);
   const pagination = [];
   for (const [label, next] of [['Previous page',offset-10],['Next page',offset+10]]) {
     if (next < 0 || (next > offset && orders.length <= next)) continue;
-    const token = randomUUID(); sellerOrderPages.set(token,{user,shopId:shop.id,status,offset:next,expires:end+300000});
+    const token = randomUUID(); sellerOrderPages.set(token,{user,shopId:shop.id,filter,offset:next,end:windowEnd,expires:end+300000});
     pagination.push(...orderButton(label,'seller:page:'+token));
+  }
+  const history = [];
+  for (const [label, target] of [['Older orders', windowStart - 1000], ...(windowEnd < end - 1000 ? [['Newer orders', Math.min(end, windowEnd + 89 * 86400000 + 1000)]] : [])]) {
+    const token = randomUUID(); sellerOrderPages.set(token,{user,shopId:shop.id,filter,offset:0,end:target,expires:end+300000});
+    history.push(...orderButton(label,'seller:page:'+token));
   }
   for (const [token,link] of sellerOrderPages) if(link.expires<=end)sellerOrderPages.delete(token);
   while(sellerOrderPages.size>1000)sellerOrderPages.delete(sellerOrderPages.keys().next().value);
-  return telegramReply(chat, shop.name + '\n' + (shipmentStatuses[status] || 'Recent orders') + '\n' + (shipping ? 'Updated in the last 89 days' : 'Created in the last 7 days') + '\nPage ' + (offset/10+1) + '\n\n' + (buttons.length ? 'Tap an order for items, tracking numbers and status history.' : 'No shop-verified orders found in this period.'), [...(status==='PENDING'&&orders.length&&role!=='viewer'?[orderButton('✅ Select all pending · Bulk fulfilment','bulk:start:'+shop.id)]:[]), ...buttons, ...(pagination.length ? [pagination] : []), orderButton('Refresh orders','seller:orders:'+shop.id+(status?':'+status:'')), orderButton('Order sections','tools:orderMenu'), ...back]);
+  const filterButton = (label,value) => orderButton((filter===value?'✓ ':'') + label,'seller:orders:'+shop.id+':'+value)[0];
+  const filters = [
+    [filterButton('Pending','PENDING'),filterButton('Ready to Ship','READY_TO_SHIP'),filterButton('Shipped','SHIPPED')],
+    [filterButton('Delivered','DELIVERED'),filterButton('Failed','FAILED'),filterButton('Cancelled','CANCELED')],
+    [filterButton('All active','ACTIVE'),filterButton('All statuses','ALL'),filterButton('Returned','RETURNED')]
+  ];
+  const dateLabel = value => new Date(value).toLocaleDateString('en-GB',{timeZone:c.orderTimeZone || (c.country==='NG'?'Africa/Lagos':'UTC')});
+  const refresh = randomUUID();sellerOrderPages.set(refresh,{user,shopId:shop.id,filter,offset:0,...(windowEnd < end-1000?{end:windowEnd}:{}),expires:end+300000});
+  return telegramReply(chat, shop.name + '\n' + (filter==='ACTIVE'?'Active orders · Pending, Ready to Ship and Shipped':filter==='ALL'?'All order statuses':shipmentStatuses[filter]) +
+    '\nUpdated during ' + dateLabel(windowStart) + ' – ' + dateLabel(windowEnd) + ' · 89 days\nPage ' + (offset/10+1) +
+    '\n\n' + (buttons.length ? 'Tap an order for items, tracking and status. Use Next page for more orders or Older orders for earlier history.' : 'No matching orders in this period. Choose Older orders or another status.'),
+    [...filters, ...(status==='PENDING'&&orders.length&&role!=='viewer'&&windowEnd>=end-1000?[orderButton('✅ Select all pending · Bulk fulfilment','bulk:start:'+shop.id)]:[]),
+      ...buttons, ...(pagination.length ? [pagination] : []), history, orderButton('Refresh orders','seller:page:'+refresh), orderButton('Order sections','tools:orderMenu'), ...back]);
 }
 
 const telegramWorkers = new TenantExecutor({concurrency:4,capacity:200});

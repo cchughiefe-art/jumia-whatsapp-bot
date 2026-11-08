@@ -265,9 +265,9 @@ test('Orders menu exposes shipped delivered and exception queues for every shop'
   const f=fixture(t);f.connect(user);
   await f.tools.orderMenu(user,user);
   const labels=f.replies.at(-1).buttons.flat().map(b=>b.text).join(' ');
-  assert.match(labels,/Shipped/);assert.match(labels,/Delivered/);assert.match(labels,/Returned/);
+  assert.match(labels,/Shipped/);assert.match(labels,/Delivered/);assert.match(labels,/Returned/);assert.match(labels,/Cancelled/);assert.match(labels,/All active/);
   const shop=f.store.get('sellerShop:'+shopId);
-  for(const [kind,status] of [['shipped','SHIPPED'],['delivered','DELIVERED'],['failed','FAILED'],['returned','RETURNED']]) {
+  for(const [kind,status] of [['shipped','SHIPPED'],['delivered','DELIVERED'],['failed','FAILED'],['cancelled','CANCELED'],['returned','RETURNED']]) {
     await f.tools.openShop(user,user,kind,shop);
     assert.equal(f.replies.at(-1).dashboard[2],'seller:orders:'+shopId+':'+status);
   }
