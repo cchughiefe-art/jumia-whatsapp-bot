@@ -10,6 +10,36 @@ import { Jumia } from '../src/jumia.js';
 import { imageUrls, attributeValue } from '../src/product-manager.js';
 const user='200', other='300', shopId='11111111-1111-1111-1111-111111111111';
 const variantId='22222222-2222-2222-2222-222222222222', attributeId='33333333-3333-3333-3333-333333333333', feedId='44444444-4444-4444-4444-444444444444';
+
+test('product Back restores local input steps and cannot restore an attempted submission',async t=>{
+  const f=fixture(t);
+  await f.tools.catalog.begin(user,user,{shopId});
+  await f.tools.handle(user,user,'Phone Glass Panel');
+  assert.equal(f.tools.catalog.draft(user).step,'description');
+  await f.tap('⬅️ Back');
+  assert.equal(f.tools.catalog.draft(user).step,'name');
+  await f.tools.handle(user,user,'Replacement Phone Glass');
+  await f.tools.handle(user,user,'A detailed and accurate replacement back glass description.');
+  assert.equal(f.tools.catalog.draft(user).step,'sellerSku');
+  const stale=f.replies.at(-1).buttons.flat().find(b=>b.text==='⬅️ Back').callback_data;
+  await f.tap('⬅️ Back');
+  assert.equal(f.tools.catalog.draft(user).step,'description');
+  assert.equal(f.tools.catalog.draft(user).data.name.value,'Replacement Phone Glass');
+  const d=f.tools.catalog.draft(user);d.attempted=true;f.tools.catalog.save(user,d);
+  await f.tools.handle(user,user,'',stale);
+  assert.equal(f.tools.catalog.draft(user).attempted,true);
+  assert.equal(f.requests.filter(r=>r.options.method==='POST').length,0);
+});
+
+test('product Back leaves the first required detail instead of looping on attribute defaults',async t=>{
+  const f=fixture(t);
+  const d={id:'back-attributes',shopId,mode:'create',step:'stock',data:{attributes:[]}};
+  f.tools.catalog.save(user,d);d.step='attribute';d.attributeIndex=0;d.attributes=[{name:'weight',mandatory:true,type:8}];
+  f.tools.catalog.save(user,d);await f.tools.catalog.prompt(user,user);
+  await f.tap('⬅️ Back');
+  assert.equal(f.tools.catalog.draft(user).step,'stock');
+  assert.equal(f.requests.filter(r=>r.options.method==='POST').length,0);
+});
 function fixture(t) {
   const dir=mkdtempSync(join(tmpdir(),'product-bot-')),store=new Store(dir,randomBytes(32).toString('base64'));
   const replies=[],requests=[];let failWrite=false,existing=false;

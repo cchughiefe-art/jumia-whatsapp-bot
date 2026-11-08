@@ -45,7 +45,29 @@ export class ProductManager {
     return shop;
   }
   key(user) { return 'productDraft:' + user; }
-  save(user, draft) { this.t.store.set(this.key(user), { ...draft, expires: Date.now() + 86400000 }); }
+  save(user, draft, {checkpoint = true} = {}) {
+    const previous = this.t.store.get(this.key(user));
+    const history = [...(draft.history || [])];
+    if (checkpoint && previous?.id === draft.id && !previous.attempted && !draft.attempted &&
+      (previous.step !== draft.step || previous.attributeIndex !== draft.attributeIndex || previous.attributeMode !== draft.attributeMode)) {
+      const {history: oldHistory, expires, ...checkpoint} = previous;
+      history.push(checkpoint);
+    }
+    this.t.store.set(this.key(user), { ...draft, history: history.slice(-30), expires: Date.now() + 86400000 });
+  }
+  backButton(user, draft) {
+    return this.t.choice(user,'catalogBack',{draft:draft.id,step:draft.step,index:draft.attributeIndex},'⬅️ Back');
+  }
+  async back(user,chat,value) {
+    const draft = this.draft(user), shop = await this.shop(user,draft.shopId,true);
+    if (draft.id !== value.draft || draft.attempted || draft.submitted || this.busy.has(user)) throw Error('This draft cannot go back after submission. Check the update status.');
+    if (draft.step !== value.step || draft.attributeIndex !== value.index) throw Error('Use Back on the current product step.');
+    const history = [...(draft.history || [])], previous = history.pop();
+    if (!previous) {this.t.flows.delete(user);return this.menu(user,chat,shop);}
+    // Restore only an unsubmitted local draft, never confirmations or API writes.
+    this.t.store.set(this.key(user),{...previous,history,expires:Date.now()+86400000});
+    return this.prompt(user,chat);
+  }
   draft(user) {
     const draft = this.t.store.get(this.key(user));
     if (!draft || draft.expires < Date.now()) throw Error('No current draft. Start Add product again.');
@@ -85,18 +107,18 @@ export class ProductManager {
       d.attributeMode ||= 'required';
       d.attributeIndex ||= 0;
       while (d.attributes[d.attributeIndex] && (d.attributeMode === 'required' ? !d.attributes[d.attributeIndex].mandatory : d.attributes[d.attributeIndex].mandatory)) d.attributeIndex++;
-      this.save(user,d);
+      this.save(user,d,{checkpoint:false});
       const attribute = d.attributes[d.attributeIndex];
       if (!attribute) { d.step = 'review'; this.save(user,d); return this.preview(user,chat,d); }
       this.t.flows.set(user, { kind:'catalogInput', expires:Date.now()+600000 });
       const options = (attribute.options || []).filter(o => o.status === 'ACTIVE');
       return this.t.reply(chat, (d.attributeMode === 'required' ? 'Required detail ' : 'Optional detail ') + d.attributes.slice(0,d.attributeIndex+1).filter(a=>d.attributeMode === 'required' ? a.mandatory : !a.mandatory).length + '/' + d.attributes.filter(a=>d.attributeMode === 'required' ? a.mandatory : !a.mandatory).length + '\n' + (attribute.description || attribute.name.replaceAll('_',' ')).slice(0,120) + (attribute.mandatory ? ' (required)' : ' (optional)') + '\n' + String(attribute.description || '').slice(0,500) + (attribute.type === 3 ? '\nSend allowed values separated by commas.' : '') + (options.length ? '\nAllowed: ' + options.map(o=>o.name).join(', ').slice(0,2300) : ''), [
         ...((attribute.type === 4 || attribute.type === 6) ? (attribute.type === 6 ? ['true','false'] : options.slice(0,20).map(o=>o.name)).map(input=>this.t.choice(user,'catalogAttrOption',{ input, draft: d.id, index:d.attributeIndex },input)) : []),
-        ...(!attribute.mandatory ? [this.t.choice(user,'catalogSkip',{ draft:d.id, index:d.attributeIndex },'Skip this detail'), this.t.choice(user,'catalogReview',{draft:d.id},'Finish optional details')] : []), home
+        ...(!attribute.mandatory ? [this.t.choice(user,'catalogSkip',{ draft:d.id, index:d.attributeIndex },'Skip this detail'), this.t.choice(user,'catalogReview',{draft:d.id},'Finish optional details')] : []), this.backButton(user,d), home
       ]);
     }
     this.t.flows.set(user, { kind:'catalogInput', expires:Date.now()+600000 });
-    return this.t.reply(chat, (d.mode === 'update' ? 'Edit product\n' : 'Add product\n') + labels[d.step], [home]);
+    return this.t.reply(chat, (d.mode === 'update' ? 'Edit product\n' : 'Add product\n') + labels[d.step], [this.backButton(user,d),home]);
   }
   async references(api, kind, keyword, page = 1) {
     const key = 'catalogReference:' + kind + ':' + page;
@@ -116,7 +138,7 @@ export class ProductManager {
     const operation=kind==='categories'?'catalogCategory':'catalogBrand';
     const buttons=rows.slice(0,30).map(item=>this.t.choice(user,operation,{item,draft:d.id},kind==='categories'?(item.completePath || item.name):item.name));
     if(page<result.pages)buttons.push(this.t.choice(user,'catalogMore',{kind,keyword,page:page+1,draft:d.id},'Search more pages'));
-    return this.t.reply(chat,(rows.length?'Choose the matching '+kind+'.':'No match in these pages. Try another keyword or search more.')+'\nSearch: '+keyword,[...buttons,home]);
+    return this.t.reply(chat,(rows.length?'Choose the matching '+kind+'.':'No match in these pages. Try another keyword or search more.')+'\nSearch: '+keyword,[...buttons,this.backButton(user,d),home]);
   }
   async input(user,chat,input) {
     const d=this.draft(user); await this.shop(user,d.shopId,true);
@@ -155,6 +177,7 @@ export class ProductManager {
     this.save(user,d);return this.prompt(user,chat);
   }
   async select(user,chat,operation,value) {
+    if(operation==='catalogBack')return this.back(user,chat,value);
     if(operation==='catalogList')return this.list(user,chat,value);
     if(operation==='catalogNew')return this.begin(user,chat,value);
     if(operation==='catalogResume'){const d=this.draft(user);if(d.shopId!==value.shopId)throw Error('Draft belongs to another shop.');return this.prompt(user,chat);}
@@ -180,7 +203,7 @@ export class ProductManager {
     this.t.flows.delete(user);
     const shop=await this.shop(user,d.shopId,true),p=d.data;
     const text=[shop.name,d.mode==='create'?'New product preview':'Product change preview',textValue(p.name),p.sellerSku,'Variation: '+(p.variation||''),'Category: '+(p.category?.name||''),'Brand: '+(p.brand?.name||''),p.price?'Price: '+(d.requestedPrice||p.price).currency+' '+(d.requestedPrice||p.price).value:null,d.mode==='price'?'Existing sale discount will be cleared.':null,p.stock!=null?'Stock: '+p.stock:null,d.status?'Status: '+d.status:null,p.description?'Description: '+textValue(p.description).slice(0,1300):null,(p.attributes||[]).map(a=>a.name+': '+a.value).join('\n').slice(0,1200),p.images?'Images: '+p.images.length:null,'Jumia processes submissions asynchronously. Content remains subject to QC.'].filter(Boolean).join('\n');
-    return this.t.reply(chat,text,[this.t.choice(user,'catalogSubmit',{draft:d.id,hash:fingerprint(d.data),status:d.status},'Confirm product submission'),...((d.attributes||[]).some(a=>!a.mandatory)?[this.t.choice(user,'catalogOptional',{draft:d.id},'Add optional details')]:[]),home]);
+    return this.t.reply(chat,text,[this.t.choice(user,'catalogSubmit',{draft:d.id,hash:fingerprint(d.data),status:d.status},'Confirm product submission'),...((d.attributes||[]).some(a=>!a.mandatory)?[this.t.choice(user,'catalogOptional',{draft:d.id},'Add optional details')]:[]),this.backButton(user,d),home]);
   }
   async edit(user,chat,operation,value) {
     const shop=await this.shop(user,value.shopId,true),api=this.t.getApi(shop),{product,variation}=await api.variation(value.sku);

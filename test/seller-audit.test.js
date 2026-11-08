@@ -1,4 +1,6 @@
 import { BulkFulfillment } from '../src/bulk-fulfillment.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Navigation } from '../src/navigation.js';
 import { orderMightBelong, verifiedOrder } from '../src/orders.js';
 import { uploadSnapshot } from '../src/backup-transport.js';
 import { TenantExecutor, Supervisor } from '../src/runtime.js';
@@ -29,6 +31,38 @@ const providerId = '77777777-7777-7777-7777-777777777777';
 const user = '200';
 const other = '300';
 const owner = '100';
+
+test('Telegram Back returns through pending orders to Orders and Dashboard without Jumia writes',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.setHandler(url=>Response.json({orders:[]}));
+  let update=10000;
+  const dispatch=async(action,text)=>{
+    const message={from:{id:user},chat:{id:user,type:'private'},text,message_id:update};
+    await h.app.processTelegramUpdate({update_id:update++,...(action?{callback_query:{from:{id:user},message,id:String(update),data:action}}:{message})});
+  };
+  const back=()=>h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.text==='⬅️ Back').callback_data;
+  await dispatch(undefined,'/menu');
+  await dispatch('tools:orderMenu');assert.match(h.replies.at(-1).body.text,/📦 Orders/);
+  await dispatch('tools:pending');assert.match(h.replies.at(-1).body.text,/Pending/);
+  await dispatch(back());assert.match(h.replies.at(-1).body.text,/📦 Orders/);
+  await dispatch(back());assert.match(h.replies.at(-1).body.text,/Seller Dashboard/);
+  assert.ok(h.calls.every(call=>!call.options.method||call.options.method==='GET'));
+});
+
+test('stock Back returns from quantity to variants then search, invalidating old buttons',async t=>{
+  const h=harness(t);
+  h.setHandler(url=>url.pathname==='/catalog/products'?Response.json({products:[{name:'Glass',variations:[{id:itemId,sellerSku:'GLASS',variation:'Blue',businessClients:[{code:'jumia-ng',qc:{status:'APPROVED'}}]}]}]}):Response.json({products:[{id:itemId,sellerSku:'GLASS',globalStock:3}]}));
+  const message={chat:{id:owner,type:'private'}};
+  const buttons=()=>h.replies.filter(r=>r.method==='sendMessage').at(-1).body.reply_markup.inline_keyboard.flat();
+  await h.app.handleStock(message,'stock:start');
+  await h.app.handleStock({...message,text:'Glass'});
+  const select=buttons().find(b=>/^1\./.test(b.text)).callback_data;
+  await h.app.handleStock(message,select);assert.equal(h.app.stockState().step,'quantity');
+  await h.app.handleStock(message,buttons().find(b=>b.text==='⬅️ Back').callback_data);assert.equal(h.app.stockState().step,'variant');
+  await h.app.handleStock(message,select);assert.match(textReplies(h),/earlier stock session/);
+  await h.app.handleStock(message,buttons().find(b=>b.text==='⬅️ Back').callback_data);assert.equal(h.app.stockState().step,'search');
+  assert.ok(h.calls.every(call=>!call.options.method||call.options.method==='GET'));
+});
 const source = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8')
   .replace(/^import .*;\n/gm, '').split('const heartbeat =')[0];
 
@@ -65,7 +99,7 @@ function harness(t, realLimiter = false) {
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
   }
   context = vm.createContext({
-    BulkFulfillment, orderMightBelong, verifiedOrder, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
+    BulkFulfillment, AsyncLocalStorage, Navigation, orderMightBelong, verifiedOrder, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
     resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
     fetch: fetcher, delay: async () => {}, WhatsApp: WA,
     console: { error: (...args) => logs.push(args), log: () => {} },
@@ -74,9 +108,9 @@ function harness(t, realLimiter = false) {
       JUMIA_REFRESH_TOKEN: 'initial', TELEGRAM_BOT_TOKEN: 'test', TELEGRAM_OWNER_ID: owner } }
   });
   vm.runInContext(source + `\nglobalThis.audit = {
-    store, api, wa, c, stop: telegramStop, pollTelegram, configureAccountAlerts,
+    store, api, wa, c, stop: telegramStop, pollTelegram, processTelegramUpdate, configureAccountAlerts,
     configureSellerAlerts, scanSellerAlerts, deliverSellerNotifications, deliverOrderPhotos, deliverOrderNotices,
-    sellerDashboard, recoverWriteFeeds, deliverTelegramReplies, scanShipmentWatches, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment,
+    sellerDashboard, recoverWriteFeeds, deliverTelegramReplies, scanShipmentWatches, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment, handleStock, stockState:()=>stockFlow,
     fulfillmentSessions, sendWhatsAppNotice, itemMoney, sellerTools
   };`, context);
   const app = context.audit;

@@ -138,6 +138,7 @@ export class BulkFulfillment {
             ]
           : []),
         button("Cancel batch", "cancel:" + state.id),
+        [{text:'⬅️ Back',callback_data:'seller:orders:'+state.shopId+':PENDING'}],
         home,
       ],
     );
@@ -175,7 +176,7 @@ export class BulkFulfillment {
       return this.reply(
         chat,
         "No shared drop-off centre without a manual tracking-code requirement was returned for this selection. Select fewer orders or pack those orders individually.",
-        [button("Change selection", "page:" + state.id + ":0"), home],
+        [button("⬅️ Back", "page:" + state.id + ":0"), home],
       );
     state.phase = "providers";
     this.save(user, state);
@@ -186,7 +187,7 @@ export class BulkFulfillment {
         ...state.providers.map((provider, n) =>
           button(provider.name, "provider:" + state.id + ":" + n),
         ),
-        button("Change selection", "page:" + state.id + ":0"),
+        button("⬅️ Back", "page:" + state.id + ":0"),
         home,
       ],
     );
@@ -216,6 +217,7 @@ export class BulkFulfillment {
           "confirm:" + state.id + ":" + state.confirmToken,
         ),
         button("Change selection", "page:" + state.id + ":0"),
+        button("⬅️ Back", (state.providers?.length ? "providers:" : "page:") + state.id + (state.providers?.length ? "" : ":0")),
         button("Cancel batch", "cancel:" + state.id),
         home,
       ],

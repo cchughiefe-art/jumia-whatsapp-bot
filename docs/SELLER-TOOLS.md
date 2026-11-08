@@ -61,6 +61,12 @@ Completed bulk reports are retained for 30 days. Interrupted running checkpoints
 
 # Order queues
 
+## Back navigation
+
+Interactive Telegram screens include an `⬅️ Back` control, next to Dashboard when available. Navigation remembers up to 20 safe menu/read routes per account, including the exact order page/filter. The first Dashboard has no previous screen. Expired Back controls or controls from before a process restart return to Dashboard; a control from another account cannot reveal its destination. Async background replies do not change the current request's navigation history.
+
+Back re-renders safe routes and never repeats a stock confirmation, product submission, verification-code send, deletion or packing operation. Product forms retain up to 30 unsubmitted local draft checkpoints; an attempted/submitted draft cannot be restored through Back. Legacy stock forms invalidate older buttons and staged confirmations when stepping back. Bulk fulfilment returns from centre selection to the selection list and from review to centre selection or the order selection, without submitting writes.
+
 The Orders screen opens a combined active queue for Pending, Ready to Ship and Shipped. Each queue also exposes direct status filters for Pending, Ready to Ship, Shipped, Delivered, Failed, Cancelled and Returned, plus All statuses. Mixed-status orders are checked against shop-scoped items before inclusion.
 
 Lists show ten orders per page. Next/Previous preserve the shop, status filter and query end time. Older/Newer orders move between contiguous 89-day update windows so earlier history remains accessible within the API's maximum per-request date span. The period is shown explicitly; an empty period still offers older history. Refresh retains an older selected period. Item and pagination links are user-bound and expire after five minutes; current shop access is checked again on every request. Bulk fulfilment is offered only on the current Pending period, preserving its existing selection scope.

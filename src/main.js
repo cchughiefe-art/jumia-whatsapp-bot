@@ -1,4 +1,6 @@
 import { BulkFulfillment } from './bulk-fulfillment.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Navigation } from './navigation.js';
 import { orderMightBelong, verifiedOrder } from './orders.js';
 import { uploadSnapshot } from './backup-transport.js';
 import { TenantExecutor, Supervisor } from './runtime.js';
@@ -83,6 +85,8 @@ async function telegram(method, body) {
 }
 
 let deliveringReplies = false;
+const navigation = new Navigation();
+const navigationContext = new AsyncLocalStorage();
 const telegramReplyWorkers=new TenantExecutor({concurrency:4,capacity:100});
 async function deliverTelegramReplies() {
   if (deliveringReplies) return;
@@ -99,8 +103,12 @@ async function deliverTelegramReplies() {
 }
 async function telegramReply(chat, text, buttons) {
   const characters = Array.from(text);
+  const root = buttons === startMenu || text.startsWith('🏪 Seller Dashboard') || text.startsWith('🏪 Welcome to your seller dashboard');
+  let keyboard = buttons || [];
+  if (!root && !keyboard.flat().some(button => ['home:menu','tools:home'].includes(button.callback_data))) keyboard = [...keyboard, homeButton];
+  keyboard = navigation.keyboard(chat, keyboard, navigationContext.getStore());
   for (let i = 0; i < characters.length; i += 1800) {
-    store.replyQueued({ chat_id: chat, text: characters.slice(i, i + 1800).join(''), ...(i + 1800 >= characters.length ? { reply_markup: { inline_keyboard: buttons === startMenu || text.startsWith('🏪 Seller Dashboard') || text.startsWith('🏪 Welcome to your seller dashboard') || buttons?.flat().some(button => ['home:menu','tools:home'].includes(button.callback_data)) ? buttons : [...(buttons || []), homeButton] } } : {}) });
+    store.replyQueued({ chat_id: chat, text: characters.slice(i, i + 1800).join(''), ...(i + 1800 >= characters.length ? { reply_markup: { inline_keyboard: keyboard } } : {}) });
   }
   await deliverTelegramReplies();
 }
@@ -125,10 +133,12 @@ startMenu.push([{ text: '⚙️ Settings and seller tools', callback_data: 'tool
 const homeText = '🏪 Jumia Seller Dashboard\n\nChoose what you want to do below. Order alerts arrive on Telegram and your linked WhatsApp number.\n\nType /help for the full command list.';
 
 function stockButtons(choices) {
-  return choices.map(([text, action]) => [{
+  const buttons = choices.map(([text, action]) => [{
     text: Array.from(text).slice(0, 70).join(''),
     callback_data: 'stock:' + stockFlow.id + ':' + action
   }]);
+  buttons.push([{text:'⬅️ Back',callback_data:'stock:'+stockFlow.id+':back'}]);
+  return buttons;
 }
 
 async function readGlobalStock(variant, stockApi = api) {
@@ -178,7 +188,7 @@ function stockLabel(value) {
 
 async function handleStock(message, action) {
   const chat = message.chat.id;
-  const reply = (text, buttons) => telegramReply(chat, text, buttons);
+  const reply = (text, buttons) => telegramReply(chat, text, buttons || (stockFlow ? stockButtons([['Cancel','cancel']]) : undefined));
   if (action === 'stock:start' || message.text?.trim() === '/update_stock') {
     stockFlow = { id: randomUUID(), expires: Date.now() + 300000, step: 'search' };
     return reply('Enter the product name or seller SKU.', stockButtons([['Cancel', 'cancel']]));
@@ -190,6 +200,23 @@ async function handleStock(message, action) {
   if (action) {
     const [namespace, id, choice] = action.split(':');
     if (namespace !== 'stock' || id !== stockFlow.id) return reply('This button is from an earlier stock session.');
+    if (choice === 'back') {
+      if (stockFlow.code) store.db.prepare('DELETE FROM actions WHERE code=? AND owner=?').run(stockFlow.code,stockOwner);
+      delete stockFlow.code;
+      stockFlow.id = randomUUID(); stockFlow.expires = Date.now()+300000;
+      if (stockFlow.step === 'confirm') {
+        stockFlow.step = 'quantity';
+        return reply(stockFlow.variant.label+'\n'+stockFlow.currentLabel+'\nEnter the new total stock (0–1,000,000).');
+      }
+      if (stockFlow.step === 'quantity') {
+        stockFlow.step = 'variant';
+        return reply('Choose a variant:',stockButtons([...stockFlow.matches.map((item,i)=>[(i+1)+'. '+item.button,String(i)]),['Cancel','cancel']]));
+      }
+      if (stockFlow.step === 'variant') {
+        stockFlow.step = 'search';return reply('Enter the product name or seller SKU.');
+      }
+      stockFlow = undefined;return sellerTools.menu(telegramOwner,chat);
+    }
     if (choice === 'cancel') {
       stockFlow = undefined;
       return reply('Stock update cancelled.', startMenu);
@@ -1170,6 +1197,17 @@ async function sellerDashboard(user, chat, action, args = []) {
 
 const telegramWorkers = new TenantExecutor({concurrency:4,capacity:200});
 async function processTelegramUpdate(incoming) {
+  const callback = incoming.callback_query, message = callback?.message || incoming.message;
+  const user = String((callback?.from || message?.from)?.id);
+  if (message?.chat?.type !== 'private' || String(message.chat.id) !== user) return;
+  let action = callback?.data || message?.text?.trim() || '';
+  if (callback && action.startsWith('nav:back:')) {
+    action = navigation.follow(user,action);
+    incoming = {...incoming,callback_query:{...callback,data:action}};
+  }
+  return navigationContext.run(navigation.enter(user,action),()=>processTelegramUpdateBody(incoming));
+}
+async function processTelegramUpdateBody(incoming) {
   const updates=[incoming];
       for (const update of updates) {
         const callback = update.callback_query;
