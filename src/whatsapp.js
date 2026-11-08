@@ -2,6 +2,24 @@ import makeWASocket, { initAuthCreds, BufferJSON, proto, Browsers, DisconnectRea
 import pino from 'pino';
 import qrTerminal from 'qrcode-terminal';
 
+const filteredConsoles = new WeakSet();
+export function redactSignalSessionLogs(target = console) {
+  if (filteredConsoles.has(target)) return;
+  filteredConsoles.add(target);
+  for (const method of ['log', 'info', 'warn', 'error', 'debug']) {
+    if (typeof target[method] !== 'function') continue;
+    const original = target[method].bind(target);
+    target[method] = (...args) => {
+      // libsignal bypasses Baileys' configured logger and passes SessionEntry
+      // directly to the global console, including private ratchet keys.
+      const sessionLog = typeof args[0] === 'string' && /^(Closing session:|Opening session:|Removing old closed session:|Session already closed)/.test(args[0]);
+      original(...args.map((value, index) => (sessionLog && index > 0) ||
+        (value && typeof value === 'object' && ['currentRatchet', 'privKey', 'rootKey'].some(key => key in value))
+        ? '[WhatsApp session details redacted]' : value));
+    };
+  }
+}
+
 export function isOwnerMessage(m, config) {
   const remote = m.key.remoteJid || '';
   if (remote.endsWith('@g.us') || remote === 'status@broadcast' || remote.endsWith('@newsletter')) return false;
@@ -15,7 +33,7 @@ export function messageText(m) {
   return body?.conversation || body?.extendedTextMessage?.text || '';
 }
 export class WhatsApp {
-  constructor(config, store, handle) { Object.assign(this, { config, store, handle }); this.online = false; this.closed = false; this.backoff = 1000; this.serial = Promise.resolve(); }
+  constructor(config, store, handle) { redactSignalSessionLogs(); Object.assign(this, { config, store, handle }); this.online = false; this.closed = false; this.backoff = 1000; this.serial = Promise.resolve(); }
   auth() {
     const read = key => { const value = this.store.get('wa:' + key); return value ? JSON.parse(value, BufferJSON.reviver) : undefined; };
     const write = (key, value) => this.store.set('wa:' + key, JSON.stringify(value, BufferJSON.replacer));
@@ -95,4 +113,5 @@ export class WhatsApp {
   }
   stop() { this.closed = true; this.online = false; clearTimeout(this.reconnect); this.sock?.end(new Error('Service stopped')); }
 }
+
 

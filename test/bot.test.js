@@ -8,7 +8,7 @@ import { Store } from '../src/store.js';
 import { Jumia, apiDate } from '../src/jumia.js';
 import { Monitor } from '../src/monitor.js';
 import { Commands } from '../src/commands.js';
-import { isOwnerMessage, messageText } from '../src/whatsapp.js';
+import { isOwnerMessage, messageText, redactSignalSessionLogs } from '../src/whatsapp.js';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'jumia-test-'));
@@ -19,6 +19,18 @@ function fixture(t) {
 }
 const config = { country: 'NG', businessClient: 'jumia-ng', lookbackDays: 7, ownerPhone: '2348012345678' };
 const variation = { id: 'variation-id', sellerSku: 'GLASS', businessClients: [{ code: 'jumia-ng', qc: { status: 'APPROVED' }, status: 'INACTIVE' }] };
+
+test('Signal session console dumps redact private keys without suppressing useful connection errors',()=>{
+  const output=[],logger=Object.fromEntries(['log','info','warn','error','debug'].map(method=>[method,(...args)=>output.push({method,args})]));
+  redactSignalSessionLogs(logger);const wrapped=logger.info;redactSignalSessionLogs(logger);assert.equal(logger.info,wrapped);
+  const session={currentRatchet:{ephemeralKeyPair:{privKey:Buffer.from('test-session-secret')},rootKey:Buffer.from('test-root-secret')}};
+  logger.info('Closing session:',session);logger.warn('Session already closed',{arbitrarySecret:'test-session-secret'});logger.debug('Other dump',session);
+  logger.error('WhatsApp reconnect failed',{status:408});logger.log('WhatsApp connected');
+  assert.ok(!JSON.stringify(output).includes('test-session-secret'));assert.ok(!JSON.stringify(output).includes('test-root-secret'));
+  assert.ok(output.slice(0,3).every(row=>row.args[1]==='[WhatsApp session details redacted]'));
+  assert.equal(output[3].args[1].status,408);assert.equal(output[4].args[0],'WhatsApp connected');
+  assert.equal(session.currentRatchet.ephemeralKeyPair.privKey.toString(),'test-session-secret','redaction does not mutate session keys');
+});
 
 test('NG order polling includes a new order when the API interprets date filters in Lagos time', async t=>{
   const {store}=fixture(t),now=Date.parse('2026-11-08T07:18:50Z'),requests=[];
@@ -186,3 +198,4 @@ test('live NGN offer is labelled correctly; missing global currency stays unknow
   const code = store.stage('owner', { command: 'price', sku: 'GLASS', id: v.id, value: 5 });
   await assert.rejects(commands.handle('owner', '!j confirm ' + code), /write currency is verified/);
 });
+
