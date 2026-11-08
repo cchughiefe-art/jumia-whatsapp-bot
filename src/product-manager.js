@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import { normalized, referenceScore, categoryHints, suggestedSku, variationSuggestions, brandHint } from './product-suggestions.js';
 const home = [{ text: 'Products', callback_data: 'tools:catalog' }];
 const countryCurrency = { NG: 'NGN', GH: 'GHS', KE: 'KES', EG: 'EGP', MA: 'MAD', CI: 'XOF', SN: 'XOF', UG: 'UGX', DZ: 'DZD', TN: 'TND', ZA: 'ZAR' };
 const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -37,7 +38,7 @@ export function attributeValue(attribute, input) {
   return type === 6 ? value.toLowerCase() : value;
 }
 export class ProductManager {
-  constructor(tools) { this.t = tools; this.busy = new Set(); }
+  constructor(tools) { this.t = tools; this.busy = new Set(); this.searches = new Map(); }
   async shop(user, id, write = false) {
     const shop = (await this.t.shops(user)).find(s => s.id === id && (!write || s.owner === user));
     if (!shop) throw Error(write ? 'Only the shop owner can manage products.' : 'Shop access changed.');
@@ -62,6 +63,7 @@ export class ProductManager {
     const draft = this.draft(user), shop = await this.shop(user,draft.shopId,true);
     if (draft.id !== value.draft || draft.attempted || draft.submitted || this.busy.has(user)) throw Error('This draft cannot go back after submission. Check the update status.');
     if (draft.step !== value.step || draft.attributeIndex !== value.index) throw Error('Use Back on the current product step.');
+    this.cancelLookup(user);
     const history = [...(draft.history || [])], previous = history.pop();
     if (!previous) {this.t.flows.delete(user);return this.menu(user,chat,shop);}
     // Restore only an unsubmitted local draft, never confirmations or API writes.
@@ -74,6 +76,7 @@ export class ProductManager {
     return draft;
   }
   async menu(user, chat, shop) {
+    this.cancelLookup(user);
     return this.t.reply(chat, shop.name + '\nManage products', [
       this.t.choice(user, 'catalogList', { shopId: shop.id }, 'Browse products'),
       this.t.choice(user, 'search', shop.id, 'Search products'),
@@ -95,13 +98,14 @@ export class ProductManager {
   }
   async begin(user, chat, value) {
     const shop = await this.shop(user, value.shopId, true);
+    this.cancelLookup(user);
     this.save(user, { id: randomUUID(), shopId: shop.id, mode: 'create', step: 'name', data: { attributes: [] } });
     return this.prompt(user, chat);
   }
-  async prompt(user, chat) {
+  async prompt(user, chat, {manual = false} = {}) {
     const d = this.draft(user); await this.shop(user, d.shopId, true);
     if (d.submitted || d.attempted) return this.t.reply(chat, 'This draft has already been submitted or its submission is uncertain. Check Latest update before starting another product with the same SKU.', [home]);
-    const labels = { name:'Send the product name (3–200 characters).', description:'Send an accurate product description (20–10,000 characters).', sellerSku:'Send a unique seller SKU (letters, numbers, hyphen or underscore, max 100).', variation:'Send the colour, size or variation label. For a standalone item, send Standard.', categorySearch:'Send a category keyword. You will choose from Jumia categories.', brandSearch:'Send the actual brand name, or Generic for an unbranded product.', images:'Send 1–8 public HTTPS image links, separated by spaces. The first is the main image. Telegram photo download links contain a secret bot token and cannot be used. No public image-hosting service is configured.', price:'Send the regular selling price in ' + countryCurrency[this.t.config.country] + ' (no currency symbols).', stock:'Send the initial total stock (0–1,000,000).' };
+    const labels = { name:'Send the product name (3–200 characters).', description:'Describe the actual product: model, features, condition and what is included (20–10,000 characters).', sellerSku:'Choose the suggested SKU below, or type your own unique code.', variation:'Choose the actual colour or size below, or type another variation. Use Standard when there is no colour/size variation.', categorySearch:'Choose a suggested Jumia category, or type a keyword. Related terms such as Earbuds and Headsets are supported.', brandSearch:'Search the brand printed on the product or packaging. Generic is only for a genuinely unbranded product; it is not a substitute for a missing brand.', images:'Send 1–8 public HTTPS image links, separated by spaces. The first is the main image. Telegram photo download links contain a secret bot token and cannot be used. No public image-hosting service is configured.', price:'Send the regular selling price in ' + countryCurrency[this.t.config.country] + ' (no currency symbols).', stock:'Send the initial total stock (0–1,000,000).' };
     if (d.step === 'review') return this.preview(user, chat, d);
     if (d.step === 'attribute') {
       d.attributeMode ||= 'required';
@@ -118,32 +122,121 @@ export class ProductManager {
       ]);
     }
     this.t.flows.set(user, { kind:'catalogInput', expires:Date.now()+600000 });
-    return this.t.reply(chat, (d.mode === 'update' ? 'Edit product\n' : 'Add product\n') + labels[d.step], [this.backButton(user,d),home]);
+    if (d.step === 'categorySearch' && !manual) return this.lookup(user,chat,'categories',textValue(d.data.name),1,{suggested:true});
+    if (d.lookup?.pending && !manual && d.lookup.step === d.step) return this.lookup(user,chat,d.lookup.kind,d.lookup.keyword,1,{suggested:d.lookup.suggested});
+    const suggestions=[];
+    if(d.step==='sellerSku') {
+      const input=suggestedSku(textValue(d.data.name),d.id);
+      suggestions.push(this.t.choice(user,'catalogSuggested',{draft:d.id,step:d.step,input},'Use '+input));
+    }
+    if(d.step==='variation') for(const input of variationSuggestions(textValue(d.data.name)))suggestions.push(this.t.choice(user,'catalogSuggested',{draft:d.id,step:d.step,input},input));
+    if(d.step==='brandSearch') {
+      const hint=brandHint(textValue(d.data.name));
+      if(hint)suggestions.push(this.t.choice(user,'catalogSearch',{draft:d.id,step:d.step,kind:'brands',keyword:hint},'Search '+hint+' (from product name)'));
+      suggestions.push(this.t.choice(user,'catalogSearch',{draft:d.id,step:d.step,kind:'brands',keyword:'Generic'},'Unbranded only: find Generic'));
+    }
+    const steps=['name','description','sellerSku','variation','categorySearch','brandSearch','images','price','stock'];
+    const progress=d.mode==='create'?' · '+(steps.indexOf(d.step)+1)+'/'+steps.length:'';
+    return this.t.reply(chat, (d.mode === 'update' ? 'Edit product\n' : 'Add product'+progress+'\n') + labels[d.step]+(d.step==='sellerSku'?'\nSuggested: '+suggestedSku(textValue(d.data.name),d.id):''), [...suggestions,this.backButton(user,d),home]);
   }
   async references(api, kind, keyword, page = 1) {
-    const key = 'catalogReference:' + kind + ':' + page;
+    const key = 'catalogReference:v2:' + this.t.config.country + ':' + kind + ':' + page;
     let cached = this.t.store.get(key);
     if (!cached || cached.at < Date.now()-3600000) {
       const result = await api.request('/catalog/' + kind, { query: { page, ...(kind === 'categories' ? { size:100 } : {}) } });
-      if (!Array.isArray(result[kind]) || !Number.isInteger(result.page?.totalOfPages)) throw Error('Jumia did not return valid ' + kind + '.');
+      if (!Array.isArray(result[kind]) || !Number.isInteger(result.page?.totalOfPages) || result.page.totalOfPages < 0 || result.page.totalOfPages > 10000 || (Number.isInteger(result.page.current)&&result.page.current!==page)) throw Error('Jumia did not return valid ' + kind + '.');
       cached={ rows:result[kind], pages:result.page.totalOfPages, at:Date.now() }; this.t.store.set(key,cached);
     }
-    return { ...cached, rows:cached.rows.filter(item => (kind !== 'categories' || (!item.hasChildren && item.attributeSet?.sid)) && [item.name,item.completePath].join(' ').toLowerCase().includes(keyword.toLowerCase())) };
+    return { ...cached, rows:cached.rows.filter(item => /^\d+$/.test(String(item.code)) && Number.isSafeInteger(Number(item.code)) && typeof item.name==='string' && (kind !== 'categories' || (!item.hasChildren && /^[a-f0-9-]{36}$/i.test(item.attributeSet?.sid||''))) && referenceScore(kind,item,keyword)>0) };
   }
-  async lookup(user,chat,kind,keyword,start=1) {
+  cancelLookup(user) {
+    const job=this.searches.get(user);if(job)job.cancelled=true;
+    this.searches.delete(user);
+  }
+  currentLookup(job) {
+    if(job.cancelled||this.t.config.signal?.aborted||this.searches.get(job.user)!==job)return false;
+    try {
+      const d=this.t.store.get(this.key(job.user));
+      return d?.id===job.draft && d.step===job.step && d.lookup?.id===job.id && !d.attempted && d.expires>Date.now() &&
+        this.t.store.get('sellerShop:'+d.shopId)?.owner===job.user && (this.t.store.get('sellerMembership:'+job.user)||[]).includes('sellerShop:'+d.shopId);
+    } catch {return false;}
+  }
+  async searchPages(job,api,budget) {
+    for(let i=0;i<budget&&!job.complete&&this.currentLookup(job)&&Date.now()<job.deadline;i++) {
+      const result=await this.references(api,job.kind,job.keyword,job.page);
+      if(!this.currentLookup(job))return;
+      const additions=result.rows.filter(item=>!job.rows.has(String(item.code)));
+      for(const item of result.rows)job.rows.set(String(item.code),item);
+      job.total=result.pages;job.complete=job.page>=result.pages;job.page++;
+      if(additions.some(item=>job.kind==='categories'||referenceScore('brands',item,job.keyword)>=950)){job.matched=true;break;}
+    }
+  }
+  async showLookup(job,{failed=false,pending=false}={}) {
+    if(!this.currentLookup(job))return;
+    const d=this.draft(job.user);
+    const rows=[...job.rows.values()].sort((a,b)=>referenceScore(job.kind,b,job.keyword)-referenceScore(job.kind,a,job.keyword)||String(a.name).localeCompare(String(b.name))).slice(0,12);
+    d.lookup={id:job.id,step:job.step,kind:job.kind,keyword:job.keyword,pending,suggested:job.suggested,rows};
+    this.save(job.user,d,{checkpoint:false});
+    const operation=job.kind==='categories'?'catalogCategory':'catalogBrand';
+    const buttons=rows.map(item=>{
+      const path=String(item.completePath||'').split('/').map(s=>s.trim()).filter(Boolean);
+      if(normalized(path.at(-1))===normalized(item.name))path.pop();
+      return this.t.choice(job.user,operation,{item,draft:d.id,search:job.id},job.kind==='categories'?item.name+(path.length?' · '+path.join(' / '):''):(referenceScore('brands',item,job.keyword)<600?'Similar: ':'')+item.name);
+    });
+    let message;
+    if(pending)message='Searching Jumia for '+job.keyword+'…\nI’ll show matches automatically. You can type a different search or use Back while this runs.';
+    else if(failed)message='Jumia search was interrupted. Your draft is saved. Retry the search or type another keyword.';
+    else if(rows.length)message=(job.suggested?'Suggested categories for your product.':'Choose the matching '+(job.kind==='brands'?'brand':'category')+'.')+'\nThese are actual Jumia options; check the match before choosing.';
+    else if(job.complete)message=job.kind==='brands'?'No matching registered brand found. Check the spelling on the packaging. If the brand is missing, ask Jumia Seller Support to add it.':'No matching category found. Try the product type rather than its model name.';
+    else message='The search is taking longer than expected. Your draft is saved; resume the search or try another keyword.';
+    if(job.kind==='brands'&&!pending)message+='\nSimilar spellings are suggestions, not brand corrections. Generic is only for genuinely unbranded items.';
+    if(job.kind==='categories'&&rows.length)message+='\n\n'+rows.map((item,i)=>(i+1)+'. '+(item.completePath||item.name)).join('\n').slice(0,2000);
+    if(!pending&&(!job.complete||failed))buttons.push(this.t.choice(job.user,'catalogSearch',{draft:d.id,step:d.step,kind:job.kind,keyword:job.keyword,page:failed?1:job.page},failed?'Retry search':'Find more matches'));
+    if(job.kind==='categories')for(const hint of categoryHints(job.keyword).slice(0,3))if(normalized(hint)!==normalized(job.keyword))buttons.push(this.t.choice(job.user,'catalogSearch',{draft:d.id,step:d.step,kind:job.kind,keyword:hint},'Try '+hint));
+    if(job.kind==='brands'&&normalized(job.keyword)!=='generic')buttons.push(this.t.choice(job.user,'catalogSearch',{draft:d.id,step:d.step,kind:job.kind,keyword:'Generic'},'Unbranded only: find Generic'));
+    return this.t.reply(job.chat,message+(job.suggested?'\nProduct: ':'\nSearch: ')+job.keyword,[...buttons,this.backButton(job.user,d),home]);
+  }
+  async finishLookup(job,api) {
+    try {
+      while(this.currentLookup(job)&&!job.complete&&Date.now()<job.deadline) {
+        await this.searchPages(job,api,10);
+        if(job.matched)break;
+      }
+      if(this.currentLookup(job))await this.showLookup(job);
+    } catch {
+      if(this.currentLookup(job))await this.showLookup(job,{failed:true});
+    } finally {if(this.searches.get(job.user)===job)this.searches.delete(job.user);}
+  }
+  async lookup(user,chat,kind,keyword,start=1,{suggested=false}={}) {
     const d=this.draft(user),shop=await this.shop(user,d.shopId,true),api=this.t.getApi(shop);
-    if (!keyword || keyword.length>100) throw Error('Send a search term up to 100 characters.');
-    let page=start, result, rows=[];
-    for(let i=0;i<10;i++,page++) { result=await this.references(api,kind,keyword,page); rows.push(...result.rows); if(rows.length>=15||page>=result.pages) break; }
-    const operation=kind==='categories'?'catalogCategory':'catalogBrand';
-    const buttons=rows.slice(0,30).map(item=>this.t.choice(user,operation,{item,draft:d.id},kind==='categories'?(item.completePath || item.name):item.name));
-    if(page<result.pages)buttons.push(this.t.choice(user,'catalogMore',{kind,keyword,page:page+1,draft:d.id},'Search more pages'));
-    return this.t.reply(chat,(rows.length?'Choose the matching '+kind+'.':'No match in these pages. Try another keyword or search more.')+'\nSearch: '+keyword,[...buttons,this.backButton(user,d),home]);
+    if(!['categories','brands'].includes(kind)||d.step!==(kind==='categories'?'categorySearch':'brandSearch'))throw Error('Search step changed. Use the current product step.');
+    keyword=keyword?.trim();if(!keyword||keyword.length>200)throw Error('Send a search term up to 200 characters.');
+    const continuing=start>1&&d.lookup?.kind===kind&&d.lookup.keyword===keyword;
+    const prior=continuing?(d.lookup.rows||[]):[];
+    if(!continuing)start=1;
+    this.cancelLookup(user);
+    const job={id:randomUUID(),user,chat,draft:d.id,step:d.step,kind,keyword,suggested,page:Math.max(1,start),rows:new Map(prior.map(item=>[String(item.code),item])),deadline:Date.now()+540000};
+    d.lookup={id:job.id,step:d.step,kind,keyword,pending:true,suggested};this.save(user,d,{checkpoint:false});this.searches.set(user,job);
+    this.t.flows.set(user,{kind:'catalogInput',expires:Date.now()+600000});
+    try {
+      await this.searchPages(job,api,2);
+      if(!this.currentLookup(job))return;
+      if(job.complete||job.matched) {
+        await this.showLookup(job);if(this.searches.get(user)===job)this.searches.delete(user);return;
+      }
+      await this.showLookup(job,{pending:true});
+      job.task=this.finishLookup(job,api).catch(()=>{});
+    } catch {
+      if(this.currentLookup(job))await this.showLookup(job,{failed:true});
+      if(this.searches.get(user)===job)this.searches.delete(user);
+    }
   }
   async input(user,chat,input) {
     const d=this.draft(user); await this.shop(user,d.shopId,true);
     if(d.attempted)throw Error('Submission already attempted. Check the update status.');
+    if(d.step!=='review')this.t.flows.set(user,{kind:'catalogInput',expires:Date.now()+600000});
     if(d.step==='categorySearch'||d.step==='brandSearch') return this.lookup(user,chat,d.step==='categorySearch'?'categories':'brands',input);
+    this.cancelLookup(user);
     if(d.step==='attribute') {
       const a=d.attributes[d.attributeIndex];
       if(!a)throw Error('Specification selection expired.');
@@ -160,6 +253,9 @@ export class ProductManager {
       if(d.mode==='update')d.data.attributes=d.data.attributes.map(a=>a.name===d.step?{...a,value:d.data[d.step].value}:a);
     } else if(d.step==='sellerSku') {
       if(!/^[A-Za-z0-9_-]{1,100}$/.test(input))throw Error('Use letters, numbers, hyphen or underscore (max 100).');
+      const api=this.t.getApi(await this.shop(user,d.shopId,true));
+      for await(const page of api.products({sellerSku:input}))if(page.some(product=>(product.variations||[]).some(v=>v.sellerSku===input)))throw Error('This SKU already exists. Choose the suggested SKU or enter a different code.');
+      if(this.t.store.get('productPending:'+user+':'+d.shopId+':'+input))throw Error('This SKU has an earlier submission needing review. Check the existing update before reusing it.');
       d.data.sellerSku=input;d.data.parentSku=input;
     } else if(d.step==='variation') { if(!input||input.length>100)throw Error('Enter a variation up to 100 characters.');d.data.variation=input; if(d.mode==='update')d.data.attributes=d.data.attributes.map(a=>a.name==='variation'?{...a,value:input}:a); }
     else if(d.step==='images') d.data.images=imageUrls(input);
@@ -185,16 +281,26 @@ export class ProductManager {
     if(operation==='catalogSubmit')return this.submit(user,chat,value);
     const d=this.draft(user);await this.shop(user,d.shopId,true);
     if(d.id!==value.draft||d.attempted)throw Error('This draft selection expired. Resume your current draft.');
+    if(operation==='catalogSuggested') {
+      if(d.step!==value.step||!['sellerSku','variation'].includes(d.step))throw Error('Use suggestions on the current product step.');
+      return this.input(user,chat,value.input);
+    }
+    if(operation==='catalogSearch') {
+      if(d.step!==value.step)throw Error('Search step changed. Use the current product step.');
+      return this.lookup(user,chat,value.kind,value.keyword,value.page||1);
+    }
     if(operation==='catalogOptional'){ d.attributeMode='optional';d.attributeIndex=0;d.step='attribute';this.save(user,d);return this.prompt(user,chat); }
     if(operation==='catalogReview'){ d.step='review';this.save(user,d);return this.preview(user,chat,d); }
-    if(operation==='catalogMore')return this.lookup(user,chat,value.kind,value.keyword,value.page);
+    if(operation==='catalogMore')return this.lookup(user,chat,value.kind,value.keyword);
+    if(value.search&&value.search!==d.lookup?.id)throw Error('Search changed. Choose from the latest suggestions.');
     if(operation==='catalogCategory') {
       if(d.step!=='categorySearch')throw Error('Category step changed.');
+      this.cancelLookup(user);
       const {item}=value;d.data.category={code:item.code,name:item.name};
       const result=await this.t.getApi(await this.shop(user,d.shopId,true)).request('/catalog/attribute-sets/'+item.attributeSet.sid);
       if(!Array.isArray(result.attributes))throw Error('Required category specifications could not be loaded.');
       d.attributes=result.attributes;d.attributeSet=item.attributeSet.sid;d.step='brandSearch';
-    } else if(operation==='catalogBrand') {if(d.step!=='brandSearch')throw Error('Brand step changed.');d.data.brand={code:Number(value.item.code),name:value.item.name};d.step=d.mode==='create'?'images':'review';}
+    } else if(operation==='catalogBrand') {if(d.step!=='brandSearch')throw Error('Brand step changed.');this.cancelLookup(user);d.data.brand={code:Number(value.item.code),name:value.item.name};d.step=d.mode==='create'?'images':'review';}
     else if(operation==='catalogAttrOption') {if(d.step!=='attribute'||value.index!==d.attributeIndex)throw Error('Specification step changed.');return this.input(user,chat,value.input);}
     else if(operation==='catalogSkip') {const a=d.attributes[d.attributeIndex];if(d.step!=='attribute'||value.index!==d.attributeIndex||a?.mandatory)throw Error('Required specifications cannot be skipped.');d.attributeIndex++;}
     this.save(user,d);return this.prompt(user,chat);
@@ -271,3 +377,4 @@ export class ProductManager {
     } finally {this.busy.delete(user);}
   }
 }
+

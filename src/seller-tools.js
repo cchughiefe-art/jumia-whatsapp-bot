@@ -456,6 +456,7 @@ export class SellerTools {
     return this.reply(chat, text[step] || text.home, [...buttons, row('Connect my Jumia shop', 'connect'), home]);
   }
   async handle(user, chat, input, action = '', callbackId, updateId) {
+    if((action&&!action.startsWith('tools:catalog'))||['/start','/menu','/cancel','/tools'].includes(input))this.catalog.cancelLookup(user);
     const join = input.match(/^\/(?:join\s+|start\s+invite_)([a-f0-9]{24})$/);
     const toolAction = action.startsWith('tools:');
     const command = input.match(/^\/(digest|remind|plan_set|default_plan|grant_plan|reply_ticket|close_ticket|billing|billing_bank)(?:\s+(.*))?$/s);
@@ -593,7 +594,14 @@ export class SellerTools {
         else throw new Error('Unknown action. Open Seller tools.');
       }
       // Feed identifiers are scoped separately because updates survive process restarts.
-    } catch (error) { await this.reply(chat, error.message || 'Could not complete this step. Open Connection recovery.', [home]); }
+    } catch (error) {
+      const draft=this.store.get('productDraft:'+user),catalogStep=action.startsWith('tools:catalog')||flow?.kind==='catalogInput';
+      const owned=draft&&this.store.get('sellerShop:'+draft.shopId)?.owner===user;
+      const resumable=catalogStep&&owned&&draft.expires>Date.now()&&!draft.attempted&&!draft.submitted;
+      if(resumable&&draft.step!=='review')this.flows.set(user,{kind:'catalogInput',expires:Date.now()+600000});
+      await this.reply(chat,(error.message || 'Could not complete this step. Open Connection recovery.')+(resumable?'\nYour draft is saved. Correct this step or resume below.':''),[
+        ...(resumable?[this.choice(user,'catalogResume',{shopId:draft.shopId},'Resume product draft'),this.catalog.backButton(user,draft)]:[]),home]);
+    }
     return true;
   }
   async command(user, chat, name, argument) {

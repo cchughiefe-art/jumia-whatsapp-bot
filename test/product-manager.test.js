@@ -7,9 +7,129 @@ import { randomBytes } from 'node:crypto';
 import { Store } from '../src/store.js';
 import { SellerTools } from '../src/seller-tools.js';
 import { Jumia } from '../src/jumia.js';
-import { imageUrls, attributeValue } from '../src/product-manager.js';
+import { ProductManager, imageUrls, attributeValue } from '../src/product-manager.js';
+import { referenceScore, suggestedSku } from '../src/product-suggestions.js';
 const user='200', other='300', shopId='11111111-1111-1111-1111-111111111111';
 const variantId='22222222-2222-2222-2222-222222222222', attributeId='33333333-3333-3333-3333-333333333333', feedId='44444444-4444-4444-4444-444444444444';
+
+const headset={code:77,name:'Bluetooth & Corded Headsets',completePath:'Phones & Tablets / Accessories / Bluetooth & Corded Headsets',hasChildren:false,attributeSet:{sid:attributeId}};
+const finishSearch=async f=>{const task=f.tools.catalog.searches.get(user)?.task;if(task)await task;};
+function searchDraft(f,step='brandSearch',name='Jamax Maxbuds7 Wireless Earbuds Black'){
+  f.tools.catalog.save(user,{id:'search-draft-123',shopId,mode:'create',step,data:{name:{value:name},attributes:[]}});
+}
+
+test('earbuds and wireless earphones suggest real headset categories, never fabricated category codes',()=>{
+  for(const query of ['Earbuds','Earphones','Wireless Bluetooth Earphones','Jamax Maxbuds7 Wireless Earbuds Black'])assert.ok(referenceScore('categories',headset,query)>0,query);
+  assert.equal(referenceScore('categories',{name:'Running Shoes',completePath:'Fashion / Shoes'},'Earbuds'),0);
+  const sku=suggestedSku('Jamax Maxbuds7 Black','ab123456-1234-1234-1234-123456789012');assert.match(sku,/^JAMAX-MAXBUDS7-BLACK-AB123456$/);
+});
+
+test('suggested SKU, actual colour and automatic categories advance the wizard without guessing keywords',async t=>{
+  const f=fixture(t);f.setReference('categories',()=>({categories:[headset],page:{totalOfPages:1}}));
+  await f.tools.catalog.begin(user,user,{shopId});
+  await f.tools.handle(user,user,'Jamax Maxbuds7 Wireless Earbuds Black');await f.tools.handle(user,user,'Wireless earphones in black with the accessories shown on the packaging.');
+  assert.match(f.replies.at(-1).text,/Suggested: JAMAX-MAXBUDS7/);
+  await f.tap('Use JAMAX');assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text==='Black'));
+  await f.tap('Black');assert.match(f.replies.at(-1).text,/Suggested categories/);
+  assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text.startsWith('Bluetooth & Corded Headsets')));
+  await f.tap('Bluetooth & Corded');assert.equal(f.tools.catalog.draft(user).data.category.code,77);
+  assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text.includes('Search Jamax')));
+  assert.equal(f.tools.catalog.draft(user).data.brand,undefined);assert.equal(f.requests.filter(r=>r.options.method==='POST').length,0);
+});
+
+test('Generic beyond page ten is found automatically and selected only with its real Jumia code',async t=>{
+  const f=fixture(t);searchDraft(f);let release;const gate=new Promise(resolve=>{release=resolve;});
+  f.setReference('brands',async page=>{if(page===3)await gate;return {brands:page===17?[{code:900,name:'Generic'}]:[{code:page,name:'Brand '+page}],page:{totalOfPages:17}};});
+  await f.tools.catalog.input(user,user,'Generic');assert.match(f.replies.at(-1).text,/show matches automatically/);
+  release();await finishSearch(f);
+  assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text==='Generic'));
+  assert.ok(!f.replies.at(-1).buttons.flat().some(b=>/Search more pages/.test(b.text)));
+  assert.equal(f.tools.catalog.draft(user).data.brand,undefined);
+  await f.tap('Generic');assert.equal(f.tools.catalog.draft(user).data.brand.code,900);
+  assert.equal(f.tools.catalog.draft(user).step,'images');assert.equal(f.requests.filter(r=>r.options.method==='POST').length,0);
+});
+
+test('automatic category suggestions search beyond the first pages and show the leaf name first',async t=>{
+  const f=fixture(t);searchDraft(f,'categorySearch');
+  f.setReference('categories',page=>({categories:page===12?[headset]:[{...headset,code:page,name:'Running Shoes',completePath:'Fashion / Shoes'}],page:{totalOfPages:12}}));
+  await f.tools.catalog.prompt(user,user);await finishSearch(f);
+  const body=f.replies.at(-1);assert.match(body.text,/Phones & Tablets \/ Accessories/);
+  assert.ok(body.buttons.flat().some(b=>b.text.startsWith(headset.name)));
+});
+
+test('brand typos offer labelled alternatives and never silently replace Jamax with Jamex or Generic',async t=>{
+  const f=fixture(t);searchDraft(f);
+  f.setReference('brands',()=>({brands:[{code:82,name:'Jamex'},{code:1,name:'Generic'}],page:{totalOfPages:1}}));
+  await f.tools.catalog.input(user,user,'Jamax');
+  assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text==='Similar: Jamex'));
+  assert.match(f.replies.at(-1).text,/not brand corrections.*Generic is only/s);
+  assert.equal(f.tools.catalog.draft(user).data.brand,undefined);
+});
+
+test('a genuinely absent brand gives a completed-search explanation instead of recommending a fake brand',async t=>{
+  const f=fixture(t);searchDraft(f);f.setReference('brands',page=>({brands:[{code:page,name:'Unrelated '+page}],page:{totalOfPages:13}}));
+  await f.tools.catalog.input(user,user,'Jamax');await finishSearch(f);
+  assert.match(f.replies.at(-1).text,/No matching registered brand found.*Seller Support/s);
+  assert.equal(f.tools.catalog.draft(user).data.brand,undefined);
+  assert.equal(f.requests.filter(r=>r.options.method==='POST').length,0);
+});
+
+test('Back during a background search cancels late results and preserves earlier product input',async t=>{
+  const f=fixture(t);searchDraft(f,'variation');const d=f.tools.catalog.draft(user);d.step='brandSearch';f.tools.catalog.save(user,d);
+  let release;const gate=new Promise(resolve=>{release=resolve;});f.setReference('brands',async page=>{if(page===3)await gate;return {brands:page===4?[{code:4,name:'Jamax'}]:[],page:{totalOfPages:4}};});
+  await f.tools.catalog.input(user,user,'Jamax');const task=f.tools.catalog.searches.get(user).task;
+  await f.tap('⬅️ Back');const before=f.replies.length;release();await task;
+  assert.equal(f.replies.length,before);assert.equal(f.tools.catalog.draft(user).step,'variation');
+  assert.equal(f.tools.catalog.draft(user).data.name.value,'Jamax Maxbuds7 Wireless Earbuds Black');
+});
+
+test('changing the search rejects stale result buttons and keeps manual search input active',async t=>{
+  const f=fixture(t);searchDraft(f);f.setReference('brands',()=>({brands:[{code:4,name:'Jamax'},{code:1,name:'Generic'}],page:{totalOfPages:1}}));
+  await f.tools.catalog.input(user,user,'Jamax');const old=f.replies.at(-1).buttons.flat().find(b=>b.text==='Jamax').callback_data;
+  await f.tools.catalog.input(user,user,'Generic');await f.tools.handle(user,user,'',old);
+  assert.match(f.replies.at(-1).text,/Search changed/);assert.equal(f.tools.catalog.draft(user).data.brand,undefined);
+  assert.equal(f.tools.flows.get(user).kind,'catalogInput');
+  await f.tools.catalog.input(user,user,'Generic');await f.tap('Generic');assert.equal(f.tools.catalog.draft(user).data.brand.code,1);
+});
+
+test('duplicate SKU is caught immediately and the vendor can correct it without restarting the draft',async t=>{
+  const f=fixture(t);searchDraft(f,'sellerSku');f.current.variation.sellerSku='DUPLICATE';f.setExisting(true);
+  f.tools.flows.set(user,{kind:'catalogInput',expires:Date.now()+60000});
+  await f.tools.handle(user,user,'DUPLICATE');assert.match(f.replies.at(-1).text,/SKU already exists/);
+  assert.equal(f.tools.catalog.draft(user).step,'sellerSku');assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text==='Resume product draft'));
+  await f.tools.handle(user,user,'DIFFERENT-SKU');assert.equal(f.tools.catalog.draft(user).step,'variation');
+  assert.equal(f.tools.catalog.draft(user).data.sellerSku,'DIFFERENT-SKU');
+});
+
+test('a failed search keeps the draft and Retry uses Jumia results without guessing a brand code',async t=>{
+  const f=fixture(t);searchDraft(f);let fail=true;
+  f.setReference('brands',()=>{if(fail)throw Error('API unavailable');return {brands:[{code:1,name:'Generic'}],page:{totalOfPages:1}};});
+  await f.tools.catalog.input(user,user,'Generic');assert.match(f.replies.at(-1).text,/search was interrupted.*draft is saved/s);
+  fail=false;await f.tap('Retry search');await f.tap('Generic');assert.equal(f.tools.catalog.draft(user).data.brand.code,1);
+});
+
+test('Resume product draft restarts an interrupted automatic search using cached references',async t=>{
+  const f=fixture(t);searchDraft(f);const d=f.tools.catalog.draft(user);d.lookup={pending:true,step:d.step,kind:'brands',keyword:'Generic'};f.tools.catalog.save(user,d);
+  f.tools.catalog=new ProductManager(f.tools);await f.tools.catalog.prompt(user,user);await finishSearch(f);
+  assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text==='Generic'));assert.equal(f.tools.catalog.draft(user).lookup.pending,false);
+});
+
+test('Find more matches retains verified choices when the remaining catalog has no additional matches',async t=>{
+  const f=fixture(t);searchDraft(f,'categorySearch');
+  f.setReference('categories',page=>({categories:page===1?[headset]:[],page:{totalOfPages:3}}));
+  await f.tools.catalog.input(user,user,'Earbuds');assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text.startsWith(headset.name)));
+  await f.tap('Find more matches');await finishSearch(f);
+  assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text.startsWith(headset.name)));assert.doesNotMatch(f.replies.at(-1).text,/No matching category/);
+  await f.tap(headset.name);assert.equal(f.tools.catalog.draft(user).data.category.code,77);
+});
+
+test('leaving for Dashboard cancels automatic search and prevents later results replacing the current screen',async t=>{
+  const f=fixture(t);searchDraft(f);let release;const gate=new Promise(resolve=>{release=resolve;});
+  f.setReference('brands',async page=>{if(page===3)await gate;return {brands:page===4?[{code:4,name:'Jamax'}]:[],page:{totalOfPages:4}};});
+  await f.tools.catalog.input(user,user,'Jamax');const task=f.tools.catalog.searches.get(user).task;
+  await f.tools.handle(user,user,'','home:menu');const count=f.replies.length;release();await task;
+  assert.equal(f.replies.length,count);assert.match(f.replies.at(-1).text,/Seller Dashboard/);assert.equal(f.tools.flows.has(user),false);
+});
 
 test('product Back restores local input steps and cannot restore an attempted submission',async t=>{
   const f=fixture(t);
@@ -42,24 +162,24 @@ test('product Back leaves the first required detail instead of looping on attrib
 });
 function fixture(t) {
   const dir=mkdtempSync(join(tmpdir(),'product-bot-')),store=new Store(dir,randomBytes(32).toString('base64'));
-  const replies=[],requests=[];let failWrite=false,existing=false;
+  const replies=[],requests=[],references={};let failWrite=false,existing=false;
   const category={code:10,name:'Phone accessories',completePath:'Phones / Accessories',hasChildren:false,attributeSet:{sid:attributeId,name:'Accessories'}};
   const attributes=[{name:'product_weight',type:8,mandatory:true,validations:{notZeroOrNegative:true}},{name:'color',type:4,mandatory:true,options:[{name:'Blue',status:'ACTIVE'},{name:'Red',status:'INACTIVE'}]},{name:'model',type:0,mandatory:false}];
   const current={product:{name:'Back glass',description:'Replacement back glass for a compatible phone.',parentSku:'GLASS',brand:{code:1,name:'Generic'},category:{code:10,name:'Phone accessories'},images:[{url:'https://example.com/glass.jpg',primary:true}],attributes:[]},variation:{id:variantId,sellerSku:'GLASS',variation:'Blue',attributes:[],businessClients:[{code:'jumia-ng',qc:{status:'APPROVED'},price:{currency:'NGN',localCurrency:'NGN',value:8000,localValue:8000}}]}};
   const api={variation:async()=>structuredClone(current),async *products(){yield existing?[{...current.product,variations:[current.variation]}]:[];},request:async(path,options={})=>{
     requests.push({path,options});
     if(options.method==='POST'){if(failWrite)throw new TypeError('fetch failed');return {feedId};}
-    if(path==='/catalog/categories')return {categories:[category],page:{current:1,totalOfPages:1}};
-    if(path==='/catalog/brands')return {brands:[{code:1,name:'Generic'}],page:{current:1,totalOfPages:1}};
+    if(path==='/catalog/categories')return references.categories?references.categories(options.query.page):{categories:[category],page:{current:1,totalOfPages:1}};
+    if(path==='/catalog/brands')return references.brands?references.brands(options.query.page):{brands:[{code:1,name:'Generic'}],page:{current:1,totalOfPages:1}};
     if(path==='/catalog/attribute-sets/'+attributeId)return {attributes};
     if(path==='/catalog/products')return {products:[{...current.product,variations:[current.variation]}]};
     throw Error('Unexpected endpoint '+path);
   },feedStatus:async()=>({status:'COMPLETED',failed:0})};
   store.set('sellerShop:'+shopId,{id:shopId,name:'Test shop',owner:user});store.set('sellerMembership:'+user,['sellerShop:'+shopId]);
   const tools=new SellerTools({store,owner:'100',config:{country:'NG',businessClient:'jumia-ng'},reply:async(chat,text,buttons)=>replies.push({chat,text,buttons}),getApi:()=>api,stock:async()=>7,photo:()=>undefined,telegram:async()=>true});
-  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  t.after(async()=>{const jobs=[...tools.catalog.searches.values()];for(const job of jobs)tools.catalog.cancelLookup(job.user);await Promise.allSettled(jobs.map(job=>job.task));store.close();rmSync(dir,{recursive:true,force:true});});
   const tap=async label=>{const button=replies.at(-1).buttons.flat().find(b=>b.text.includes(label));assert.ok(button,'button '+label);return tools.handle(user,user,'',button.callback_data);};
-  return {tools,store,replies,requests,current,attributes,tap,api,setExisting:v=>existing=v,setFailure:v=>failWrite=v};
+  return {tools,store,replies,requests,current,attributes,tap,api,setExisting:v=>existing=v,setFailure:v=>failWrite=v,setReference:(kind,fn)=>{references[kind]=fn;}};
 }
 async function createPreview(f) {
   await f.tools.handle(user,user,'','tools:catalog');await f.tap('Add a product');
@@ -85,7 +205,9 @@ test('creation rechecks mandatory attributes and detects duplicate SKU',async t=
 test('uncertain creation persists attempt marker and cannot be replayed or recreated',async t=>{
   const f=fixture(t);await createPreview(f);f.setFailure(true);await f.tap('Confirm');assert.equal(f.store.get('productDraft:'+user).attempted,true);
   await f.tools.handle(user,user,'','tools:catalog');await f.tap('Resume product');assert.match(f.replies.at(-1).text,/uncertain/);
-  await createPreview(f);await f.tap('Confirm');assert.match(f.replies.at(-1).text,/already attempted/);assert.equal(f.requests.filter(r=>r.options.method==='POST').length,1);
+  await f.tools.catalog.begin(user,user,{shopId});
+  for(const input of ['Phone back glass','A replacement blue glass panel for compatible phones.','NEW-GLASS'])await f.tools.handle(user,user,input);
+  assert.match(f.replies.at(-1).text,/earlier submission/);assert.equal(f.tools.catalog.draft(user).step,'sellerSku');assert.equal(f.requests.filter(r=>r.options.method==='POST').length,1);
 });
 test('price edits use explicit verified NGN, show discount clearing and detect stale data',async t=>{
   const f=fixture(t),value={shopId,id:variantId,sku:'GLASS'};
@@ -146,3 +268,4 @@ test('product form ignores navigation callbacks instead of validating an empty v
   assert.match(f.replies.at(-1).text,/text reply/);assert.equal(f.tools.flows.has(user),true);
   await f.tools.handle(user,user,'','tools:catalog');assert.match(f.replies.at(-1).text,/Manage products/);
 });
+
