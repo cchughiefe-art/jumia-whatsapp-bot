@@ -17,6 +17,14 @@ const finishSearch=async f=>{const task=f.tools.catalog.searches.get(user)?.task
 function searchDraft(f,step='brandSearch',name='Jamax Maxbuds7 Wireless Earbuds Black'){
   f.tools.catalog.save(user,{id:'search-draft-123',shopId,mode:'create',step,data:{name:{value:name},attributes:[]}});
 }
+test('Resume draft is offered only for a usable draft in the selected shop',async t=>{
+  const f=fixture(t),shop=await f.tools.catalog.shop(user,shopId);
+  const hasResume=()=>f.replies.at(-1).buttons.flat().some(b=>b.text==='Resume product draft');
+  await f.tools.catalog.menu(user,user,shop);assert.equal(hasResume(),false);
+  searchDraft(f);await f.tools.catalog.menu(user,user,shop);assert.equal(hasResume(),true);
+  const d=f.tools.catalog.draft(user);f.tools.catalog.save(user,{...d,attempted:true});
+  await f.tools.catalog.menu(user,user,shop);assert.equal(hasResume(),false);
+});
 
 test('earbuds and wireless earphones suggest real headset categories, never fabricated category codes',()=>{
   for(const query of ['Earbuds','Earphones','Wireless Bluetooth Earphones','Jamax Maxbuds7 Wireless Earbuds Black'])assert.ok(referenceScore('categories',headset,query)>0,query);
@@ -204,7 +212,7 @@ test('creation rechecks mandatory attributes and detects duplicate SKU',async t=
 });
 test('uncertain creation persists attempt marker and cannot be replayed or recreated',async t=>{
   const f=fixture(t);await createPreview(f);f.setFailure(true);await f.tap('Confirm');assert.equal(f.store.get('productDraft:'+user).attempted,true);
-  await f.tools.handle(user,user,'','tools:catalog');await f.tap('Resume product');assert.match(f.replies.at(-1).text,/uncertain/);
+  await f.tools.handle(user,user,'','tools:catalog');await f.tap('Review uncertain');assert.match(f.replies.at(-1).text,/uncertain/);
   await f.tools.catalog.begin(user,user,{shopId});
   for(const input of ['Phone back glass','A replacement blue glass panel for compatible phones.','NEW-GLASS'])await f.tools.handle(user,user,input);
   assert.match(f.replies.at(-1).text,/earlier submission/);assert.equal(f.tools.catalog.draft(user).step,'sellerSku');assert.equal(f.requests.filter(r=>r.options.method==='POST').length,1);

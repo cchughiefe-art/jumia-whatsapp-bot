@@ -105,6 +105,10 @@ Button-driven screens use Telegram's `editMessageText` to replace the text and i
 
 Queued edits retain their target through transport failures/restart. Telegram's unchanged-message response counts as success. A missing or uneditable menu opens a replacement; subsequent responses can use that replacement. Network/server/rate-limit errors retry the existing edit rather than generating duplicate menu messages. Order delivery history and order-credit consumption remain separate from menu transport. Previously queued sends from an older release still send normally.
 
+A newer response supersedes an undelivered menu for the same screen, so an old retry cannot restore an outdated view. Progress/results still share one screen if the first send is delayed. Queued screens recheck current shop/staff access before delivery. Text replies in an active form reuse its menu; independent notices do not take over the active form. Back includes connection/review/help/setup screens, duplicate Dashboard controls are removed, and the root dashboard has a Refresh button. Order refresh preserves its page and historical status filters retain their date window. Order and catalog photos are sent only from their photo buttons; automatic order-alert photos are unchanged.
+
+The dashboard counts waiting tracked order alerts rather than pending menu replies. Staff settings omit owner billing/review controls. Temporary API outages are distinguished from credential failures. Invalid stock quantities keep the form open for correction; summary/reminder settings have off buttons. Products offers Resume only for a usable saved draft, with separate review/status actions for attempted or submitted changes.
+
 
 ### Order alert delivery history
 

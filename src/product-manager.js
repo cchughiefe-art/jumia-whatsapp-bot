@@ -77,11 +77,14 @@ export class ProductManager {
   }
   async menu(user, chat, shop) {
     this.cancelLookup(user);
+    const draft=this.t.store.get(this.key(user));
+    const saved=draft?.shopId===shop.id&&draft.expires>Date.now();
+    const resumable=saved&&!draft.submitted&&!draft.attempted;
     return this.t.reply(chat, shop.name + '\nManage products', [
       this.t.choice(user, 'catalogList', { shopId: shop.id }, 'Browse products'),
       this.t.choice(user, 'search', shop.id, 'Search products'),
       ...(shop.owner === user ? [this.t.choice(user, 'catalogNew', { shopId: shop.id }, 'Add a product'),
-        this.t.choice(user, 'catalogResume', { shopId: shop.id }, 'Resume product draft')] : []),
+        ...(saved?[this.t.choice(user, 'catalogResume', { shopId: shop.id },resumable?'Resume product draft':draft.submitted?'Check last product update':'Review uncertain submission')]:[])] : []),
       [{ text: 'Seller tools', callback_data: 'tools:home' }]
     ]);
   }
@@ -104,7 +107,8 @@ export class ProductManager {
   }
   async prompt(user, chat, {manual = false} = {}) {
     const d = this.draft(user); await this.shop(user, d.shopId, true);
-    if (d.submitted || d.attempted) return this.t.reply(chat, 'This draft has already been submitted or its submission is uncertain. Check Latest update before starting another product with the same SKU.', [home]);
+    if (d.submitted || d.attempted) return this.t.reply(chat, d.submitted?'This product was submitted to Jumia. Check its update before making another change.':'This product submission is uncertain. Review its current Jumia state before starting another product with the same SKU.', [
+      ...(d.submitted?[[{text:'Check product update',callback_data:'tools:feed:'+d.submitted}]]:[[{text:'Review operations',callback_data:'tools:review'}]]),home]);
     const labels = { name:'Send the product name (3–200 characters).', description:'Describe the actual product: model, features, condition and what is included (20–10,000 characters).', sellerSku:'Choose the suggested SKU below, or type your own unique code.', variation:'Choose the actual colour or size below, or type another variation. Use Standard when there is no colour/size variation.', categorySearch:'Choose a suggested Jumia category, or type a keyword. Related terms such as Earbuds and Headsets are supported.', brandSearch:'Search the brand printed on the product or packaging. Generic is only for a genuinely unbranded product; it is not a substitute for a missing brand.', images:'Send 1–8 public HTTPS image links, separated by spaces. The first is the main image. Telegram photo download links contain a secret bot token and cannot be used. No public image-hosting service is configured.', price:'Send the regular selling price in ' + countryCurrency[this.t.config.country] + ' (no currency symbols).', stock:'Send the initial total stock (0–1,000,000).' };
     if (d.step === 'review') return this.preview(user, chat, d);
     if (d.step === 'attribute') {

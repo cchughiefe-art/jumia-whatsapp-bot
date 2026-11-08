@@ -117,14 +117,15 @@ export class SellerTools {
       return scan?.lastSuccess > Date.now() - Math.max((this.config.pollSeconds || 30) * 4000,180000) && !scan.failures;
     }).length;
     const checks = owned.length ? '\nOrder checks: ' + recent + '/' + owned.length + ' shops checked recently' + (recent < owned.length ? ' · needs attention' : '') : '';
-    const telegram = owned.length ? '\nTelegram alerts: ' + this.store.db.prepare("SELECT COUNT(*) count FROM telegram_replies WHERE tenant=? AND state='pending'").get(user).count + ' messages waiting' : '';
+    const telegram = owned.length ? '\nTelegram alerts: ' + this.store.db.prepare("SELECT COUNT(*) count FROM alert_deliveries WHERE owner=? AND channel='Telegram' AND state IN ('pending','awaiting_credit') AND tenant IN ("+owned.map(()=>'?').join(',')+")").get(user,...owned.map(shop=>shop.id)).count + ' order alerts waiting' : '';
     const setup=owned.length&&!this.store.get('sellerAlert:account:'+user)?.jid&&user!==this.owner?'\n\nTelegram alerts are ready. Next: Settings → WhatsApp alerts to link your number.':'';
     return this.reply(chat, '🏪 Seller Dashboard\n' + name + '\n' + role + credits + checks + telegram + alerts + setup + '\n\nWhat would you like to do?', [
       [...row('⏳ Pending', 'pending'), ...row('🚚 Ready to ship', 'ready')],
       [...row('📦 Orders', 'orderMenu'), ...row('🛍 Products', 'catalog')],
       [...row('🖨 Shipping labels', 'labels'), ...row('📋 Activity', 'history')],
       ...(owned.length ? [[...row('🔔 Alert history', 'alertHistory'), ...row('💳 Billing', 'billing')]] : []),
-      [...row('⚙️ Settings', 'settings'), ...row('💬 Help', 'help')]
+      [...row('⚙️ Settings', 'settings'), ...row('💬 Help', 'help')],
+      row('🔄 Refresh dashboard', 'home')
     ]);
   }
   async alertHistory(user, chat, offset = 0) {
@@ -147,8 +148,10 @@ export class SellerTools {
     const shops = await this.shops(user), owns = shops.some(shop => shop.owner === user);
     return this.reply(chat, '⚙️ Settings\n\nManage your connections and preferences.', [
       ...(owns ? [row('📱 WhatsApp alerts', 'whatsapp'), row('🔔 Summaries and reminders', 'schedule'), row('👥 Staff access', 'staff'), row('📍 Preferred drop-off centre', 'dropoff')] : []),
-      row('💳 Billing and order credits', 'billing'), row('🩺 Connection status', 'health'), row('⚠️ Operations needing review', 'review'), row('Privacy and delete account', 'privacy'),
-      ...(owns ? [row('🔗 Connect another shop', 'connect'), row('💳 My plan', 'plans'), row('Disconnect a shop', 'disconnect')] : []),
+      ...(owns ? [row('💳 Billing and order credits', 'billing'), row('⚠️ Operations needing review', 'review')] : []),
+      row('🩺 Connection status', 'health'), row('Privacy and delete account', 'privacy'),
+      ...(owns ? [row('🔗 Connect another shop', 'connect'), row('Disconnect a shop', 'disconnect')] : []),
+      ...(owns&&this.billing.account(user).mode==='free'&&((this.store.get('subscription:'+user)?.name||'Community')!=='Community'||Object.keys(this.store.get('servicePlans')||{}).length)?[row('My service plan','plans')]:[]),
       ...(user === this.owner ? [row('🔐 Platform administration', 'admin')] : []), home
     ]);
   }
@@ -235,12 +238,13 @@ export class SellerTools {
       ...matches.slice(0, 10).map(match => this.choice(user, 'product', match, match.label)), row('Search again', 'search'), home
     ]);
   }
-  async product(user, chat, value) {
+  async product(user, chat, value, showPhoto = false) {
     const shop = (await this.shops(user)).find(entry => entry.id === value.shopId);
     if (!shop) throw new Error('Shop access has changed.');
     const current = await this.stock(value, this.getApi(shop));
-    if (value.photo) await this.telegram('sendPhoto', { chat_id: chat, photo: value.photo, caption: value.label.slice(0, 700) }).catch(() => {});
+    if (showPhoto&&value.photo) await this.telegram('sendPhoto', { chat_id: chat, photo: value.photo, caption: value.label.slice(0, 700) }).catch(() => {});
     return this.reply(chat, shop.name + '\n' + value.label + '\nCurrent stock ' + (current ?? 'unavailable'), [
+      ...(value.photo?[this.choice(user,'productPhoto',value,'🖼 Product photo')]:[]),
       ...(shop.owner === user ? [this.choice(user, 'quantity', value, 'Change stock'),
         this.choice(user,'catalogEdit',{...value,field:'name'},'Edit product name'),
         this.choice(user,'catalogEdit',{...value,field:'description'},'Edit description'),
@@ -378,10 +382,11 @@ export class SellerTools {
           createdAfter: apiDate(Date.now() - 86400000), createdBefore: apiDate(Date.now()) })) { void page; break; }
         lines.push(shop.name + ' · API reachable');
       }
-      catch { lines.push(shop.name + ' · reconnect required'); }
+      catch(error) { lines.push(shop.name + (error.status===401||error.status===403?' · credentials need attention':' · temporarily unavailable; try again')); }
     }
     return this.reply(chat, 'Connections\nWhatsApp ' + (this.wa.online ? 'connected' : 'offline') + '\n' + (lines.join('\n') || 'No shops connected') +
-      '\nUse Reconnect Jumia to renew shop credentials. If WhatsApp is offline, the server owner needs to reconnect the sending session.', [row('Reconnect Jumia', 'connect'), row('Check again', 'health'), home]);
+      '\n'+(shops.some(shop=>shop.owner===user)?'Reconnect Jumia only if credentials need attention. ':'Ask the shop owner to resolve connection problems. ')+
+      'If WhatsApp is offline, the server owner needs to reconnect the sending session.', [...(shops.some(shop=>shop.owner===user)?[row('Reconnect Jumia', 'connect')]:[]),row('Check again', 'health'), home]);
   }
   async summary(user, since = Date.now() - 86400000) {
     const shops = (await this.shops(user)).filter(shop => shop.owner === user); const lines = [];
@@ -408,7 +413,8 @@ export class SellerTools {
     return this.reply(chat, 'Summaries and reminders · Lagos time\nDaily summary ' + (setting.time || 'off') +
       '\nPending-order reminder ' + (setting.remindHours ? 'every ' + setting.remindHours + ' hours' : 'off') +
       '\nSend /digest HH:MM or /digest off. Send /remind HOURS (1–72), or /remind off.', [
-      row('Summary now', 'summary'), row('Daily at 8 am', 'digest8'), row('Remind every 4 hours', 'remind4'), home
+      row('Summary now', 'summary'), row('Daily at 8 am', 'digest8'), row('Remind every 4 hours', 'remind4'),
+      ...(setting.time?[row('Turn daily summary off','digestOff')]:[]),...(setting.remindHours?[row('Turn reminders off','remindOff')]:[]),home
     ]);
   }
   async ticket(user, chat, message, planName) {
@@ -495,12 +501,12 @@ export class SellerTools {
         }
         if (flow.kind === 'support') { this.flows.delete(user); await this.ticket(user, chat, input); }
         if (flow.kind === 'quantity') {
-          this.flows.delete(user);
           if (!/^(0|[1-9]\d{0,6})$/.test(input) || Number(input) > 1000000) throw new Error('Enter a stock total from 0 to 1,000,000.');
           const shop = (await this.shops(user)).find(shop => shop.id === flow.value.shopId && shop.owner === user);
           if (!shop || this.writeError(user)) throw new Error(this.writeError(user) || 'Shop access changed.');
           const current = await this.stock(flow.value, this.getApi(shop));
           if (current === undefined) throw new Error('Current stock could not be verified. Search again.');
+          this.flows.delete(user);
           if (current === Number(input)) { await this.reply(chat, 'Jumia already shows that stock total.', [home]); return true; }
           const draft = { ...flow.value, current, target: Number(input), used: false };
           await this.reply(chat, shop.name + '\n' + draft.label + '\nStock ' + current + ' → ' + input, [this.choice(user, 'stockConfirm', draft, 'Confirm stock update'), home]);
@@ -552,6 +558,8 @@ export class SellerTools {
       else if (operation === 'schedule') await this.schedule(user, chat);
       else if (operation === 'digest8') await this.command(user, chat, 'digest', '08:00');
       else if (operation === 'remind4') await this.command(user, chat, 'remind', '4');
+      else if (operation === 'digestOff') await this.command(user,chat,'digest','off');
+      else if (operation === 'remindOff') await this.command(user,chat,'remind','off');
       else if (operation === 'history') {
         const names = new Map((await this.shops(user)).map(shop => [shop.id, shop.name]));
         const ids = new Set(names.keys());
@@ -583,7 +591,7 @@ export class SellerTools {
           const shop = (await this.shops(user)).find(shop => shop.id === value && shop.owner === user);
           if (!shop) throw new Error('Only the shop owner can change this setting.');
           this.store.remove('dropoff:' + value); await this.reply(chat, 'Saved centre cleared.', [home]);
-        } else if (operation === 'product') await this.product(user, chat, value);
+        } else if (operation === 'product'||operation==='productPhoto') await this.product(user, chat, value,operation==='productPhoto');
         else if (operation === 'quantity') { this.flows.set(user, { kind: 'quantity', value, expires: Date.now() + 300000 }); await this.reply(chat, 'Send the new total stock for ' + value.label, [home]); }
         else if (operation === 'stockConfirm') await this.stockConfirm(user, chat, value);
         else if (operation === 'invite') await this.invite(user, chat, value);

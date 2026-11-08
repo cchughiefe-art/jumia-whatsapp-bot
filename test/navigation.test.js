@@ -39,3 +39,12 @@ test('background replies keep request history intact and existing form Back cont
   const rows=[[{text:'⬅️ Back',callback_data:'tools:catalogBack:private'}]];
   assert.deepEqual(nav.keyboard('1',rows,nav.enter('1','tools:catalog')),rows);
 });
+test('settings subpages and guided forms return to their immediate parent without duplicate home buttons',()=>{
+  for(const route of ['health','review','summary','support','connect','disconnect','demo','labelCenter']){
+    const nav=new Navigation();nav.enter('1','tools:settings');
+    const context=nav.enter('1','tools:'+route);
+    const keys=nav.keyboard('1',[[{text:'Seller tools',callback_data:'tools:home'}],...dashboard],context);
+    assert.equal(keys.flat().filter(b=>['home:menu','tools:home'].includes(b.callback_data)).length,1);
+    assert.equal(nav.follow('1',back(keys)),'tools:settings');
+  }
+});

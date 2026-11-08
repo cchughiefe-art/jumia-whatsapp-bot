@@ -107,11 +107,15 @@ async function deliverTelegramReplies() {
     for(let pass=0;pass<20;pass++) {
       const due=store.pendingReplies();if(!due.length)break;
       await Promise.allSettled(due.map(row=>telegramReplyWorkers.submit(row.tenant,async()=>{
+        if(row.body._menu&&row.body._menuAccess!==telegramPanels.access(row.tenant)){store.replyDone(row.id);return;}
         if (!store.orderReplyAuthorized(row.id, row.body.chat_id)) { store.cancelOrderReply(row.id); sellerTools.billing.releaseIfTerminal('telegram:'+row.id); return; }
         const billing=sellerTools.billing.begin('telegram:'+row.id);if(!billing.allowed)return;
         try {
-          let body={...row.body},method=Number.isInteger(body.message_id)?'editMessageText':'sendMessage',result;
+          const {_menu:menuKey,_menuAccess:menuAccess,...payload}=row.body;
+          let body={...payload},result;
           const prior=store.get('telegramMenu:'+row.tenant),replacements=prior?.at>Date.now()-86400000?{...prior.replacements}:{};
+          if(menuKey&&Number.isInteger(prior?.screens?.[menuKey]))body.message_id=prior.screens[menuKey];
+          let method=Number.isInteger(body.message_id)?'editMessageText':'sendMessage';
           const originalId=body.message_id;
           for(let n=0;n<20&&replacements[body.message_id];n++)body.message_id=replacements[body.message_id];
           try {result=await telegram(method,body);}
@@ -119,13 +123,19 @@ async function deliverTelegramReplies() {
             if(method!=='editMessageText'||!error.editUnavailable)throw error;
             const missingId=body.message_id;
             delete body.message_id;method='sendMessage';
-            store.db.prepare('UPDATE telegram_replies SET body=? WHERE id=?').run(store.seal(JSON.stringify(body)),row.id);
+            store.db.prepare('UPDATE telegram_replies SET body=? WHERE id=?').run(store.seal(JSON.stringify({...body,...(menuKey?{_menu:menuKey,_menuAccess:menuAccess}:{})})),row.id);
             result=await telegram(method,body);
             if(Number.isInteger(result?.message_id)){replacements[originalId]=result.message_id;replacements[missingId]=result.message_id;}
           }
           const messageId=method==='editMessageText'?body.message_id:result?.message_id;
           store.transaction(()=>{
-            if(body.reply_markup&&Number.isInteger(messageId))store.set('telegramMenu:'+row.tenant,{messageId,replyId:row.id,at:Date.now(),replacements:Object.fromEntries(Object.entries(replacements).slice(-20))});
+            if(body.reply_markup&&Number.isInteger(messageId)&&(menuKey||Number.isInteger(originalId))) {
+              const current=store.get('telegramMenu:'+row.tenant)||{},pending={...current.pending};
+              if(pending[menuKey]===row.id)delete pending[menuKey];
+              store.set('telegramMenu:'+row.tenant,{...current,messageId,replyId:row.id,at:Date.now(),pending,
+                screens:Object.fromEntries(Object.entries({...current.screens,...(menuKey?{[menuKey]:messageId}:{})}).slice(-20)),
+                replacements:Object.fromEntries(Object.entries({...current.replacements,...replacements}).slice(-20))});
+            }
             store.replyDone(row.id);sellerTools.billing.finish(billing);
           });
           operations.success('telegramDelivery');if(/^(New|Recovered) Jumia order/.test(row.body.text))console.log('Telegram order alert accepted');
@@ -142,7 +152,17 @@ async function telegramReply(chat, text, buttons) {
   keyboard = navigation.keyboard(chat, keyboard, navigationContext.getStore());
   const context=navigationContext.getStore(),panel=telegramPanels.prepare(String(chat),text,keyboard);
   const target=context?.user===String(chat)?context.messageId:undefined;
-  const id=store.replyQueued({chat_id:chat,text:panel.text,reply_markup:{inline_keyboard:panel.keyboard},...(Number.isInteger(target)?{message_id:target}:{})});
+  const menuKey=context?.user===String(chat)?(context.menuKey||=(Number.isInteger(target)?'message:'+target:randomUUID())):undefined;
+  const id=store.transaction(()=>{
+    const current=store.get('telegramMenu:'+String(chat))||{},previous=current.pending?.[menuKey];
+    // Only supersede an older menu for this screen. Alerts and notices retain
+    // their durable delivery and billing records, even during a menu retry.
+    if(menuKey&&previous)store.db.prepare("DELETE FROM telegram_replies WHERE id=? AND tenant=? AND NOT EXISTS(SELECT 1 FROM alert_deliveries WHERE id=?)")
+      .run(previous,String(chat),'telegram:'+previous);
+    const id=store.replyQueued({chat_id:chat,text:panel.text,reply_markup:{inline_keyboard:panel.keyboard},...(Number.isInteger(target)?{message_id:target}:{}),...(menuKey?{_menu:menuKey,_menuAccess:telegramPanels.access(String(chat))}:{})});
+    if(menuKey)store.set('telegramMenu:'+String(chat),{...current,pending:Object.fromEntries(Object.entries({...current.pending,[menuKey]:id}).slice(-20))});
+    return id;
+  });
   await deliverTelegramReplies();
   const latest=store.get('telegramMenu:'+String(chat));
   if(context?.user===String(chat)&&latest?.replyId===id)context.messageId=latest.messageId;
@@ -1017,8 +1037,8 @@ async function sellerDashboard(user, chat, action, args = []) {
   const shops = memberships.map(key => store.get(key)).filter(shop => shop && (shop.owner === user || ['viewer', 'packing'].includes(shop.staff?.[user])));
   if (['home:menu', '/start', '/menu', '/shops'].includes(action)) action = 'seller:shops';
   const [, operation, key, argument] = action.split(':');
-  const selection = ['item', 'fulfill', 'watch', 'unwatch'].includes(operation) ? sellerOrderLinks.get(key) : undefined;
-  if (['item', 'fulfill', 'watch', 'unwatch'].includes(operation) && (!selection || selection.user !== user || selection.expires <= Date.now())) {
+  const selection = ['item', 'photos', 'fulfill', 'watch', 'unwatch'].includes(operation) ? sellerOrderLinks.get(key) : undefined;
+  if (['item', 'photos', 'fulfill', 'watch', 'unwatch'].includes(operation) && (!selection || selection.user !== user || selection.expires <= Date.now())) {
     return telegramReply(chat, 'This order link expired. Open Orders again.');
   }
   const stockLink = operation === 'confirmStock' ? sellerStockDrafts.get(user) :
@@ -1069,7 +1089,7 @@ async function sellerDashboard(user, chat, action, args = []) {
     orderButton('Recent orders', 'seller:orders:' + shop.id),
     ...(role === 'owner' ? [orderButton('Manage products', 'tools:catalog'), orderButton('Update stock', 'tools:search'), orderButton('WhatsApp alerts', 'seller:alerts:' + shop.id), orderButton('Staff access', 'tools:staff')] : []), orderButton('Seller tools', 'tools:home'), ...back
   ]);
-  if (!['orders', 'page', 'item', 'fulfill', 'watch', 'unwatch', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
+  if (!['orders', 'page', 'item', 'photos', 'fulfill', 'watch', 'unwatch', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
   const sellerApi = sellerShopApi(shop,user);
   if (operation === 'stock') return telegramReply(chat, shop.name +
     '\nEnter /shop_stock ' + shop.id + ' SELLER_SKU NEW_TOTAL. You will see current stock before confirming.', back);
@@ -1164,7 +1184,7 @@ async function sellerDashboard(user, chat, action, args = []) {
       sellerTools.record(user, shop.id, operation === 'watch' ? 'Shipment alerts enabled' : 'Shipment alerts disabled', selection.number);
     }
     const watching = watches.some(w=>w.shopId===shop.id&&w.orderId===selection.orderId&&w.owner===shop.owner);
-    await sendOrderImages(chat, items);
+    if(operation==='photos')await sendOrderImages(chat, items);
     const lines = items.map(item => [
       item.product?.name || 'Unnamed item', item.product?.variation, item.product?.sellerSku,
       item.quantity == null ? null : 'Qty ' + item.quantity, itemMoney(item), item.status
@@ -1172,6 +1192,7 @@ async function sellerDashboard(user, chat, action, args = []) {
     return telegramReply(chat, shop.name + '\nOrder ' + selection.number + '\n\n' +
       (lines.join('\n') || 'No items returned.') + '\n\n' + shipmentDetails(record, items) + (watching ? '\nWhatsApp shipment updates: enabled' : ''), [
         orderButton('🔄 Refresh shipment', 'seller:item:' + (selection.root || key)),
+        orderButton('🖼 Product photos', 'seller:photos:' + (selection.root || key)),
         ...(role === 'owner' ? [orderButton(watching ? 'Stop shipment updates' : 'Follow on WhatsApp', 'seller:' + (watching ? 'unwatch:' : 'watch:') + (selection.root || key))] : []),
         ...(role !== 'viewer' && pendingUnpacked(items).length ? [scopedButton('Choose drop-off centre', 'pack:' + selection.orderId)] : []),
         ...(role !== 'viewer' && items.some(item => item.status === 'PENDING' && item.trackingNumber) ? [scopedButton('Mark Ready to Ship', 'ready:' + selection.orderId)] : []),
@@ -1223,14 +1244,18 @@ async function sellerDashboard(user, chat, action, args = []) {
   }
   for (const [token,link] of sellerOrderPages) if(link.expires<=end)sellerOrderPages.delete(token);
   while(sellerOrderPages.size>1000)sellerOrderPages.delete(sellerOrderPages.keys().next().value);
-  const filterButton = (label,value) => orderButton((filter===value?'✓ ':'') + label,'seller:orders:'+shop.id+':'+value)[0];
+  const filterButton = (label,value) => {
+    let action='seller:orders:'+shop.id+':'+value;
+    if(!currentWindow){const token=randomUUID();sellerOrderPages.set(token,{user,shopId:shop.id,filter:value,offset:0,end:windowEnd,current:false,expires:end+300000});action='seller:page:'+token;}
+    return orderButton((filter===value?'✓ ':'') + label,action)[0];
+  };
   const filters = [
     [filterButton('Pending','PENDING'),filterButton('Ready to Ship','READY_TO_SHIP'),filterButton('Shipped','SHIPPED')],
     [filterButton('Delivered','DELIVERED'),filterButton('Failed','FAILED'),filterButton('Cancelled','CANCELED')],
     [filterButton('All active','ACTIVE'),filterButton('All statuses','ALL'),filterButton('Returned','RETURNED')]
   ];
-  const dateLabel = value => new Date(value).toLocaleDateString('en-GB',{timeZone:c.orderTimeZone || (c.country==='NG'?'Africa/Lagos':'UTC')});
-  const refresh = randomUUID();sellerOrderPages.set(refresh,{user,shopId:shop.id,filter,offset:0,...(!currentWindow?{end:windowEnd,current:false}:{}),expires:end+300000});
+  const dateLabel = value => new Date(value).toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric',timeZone:c.orderTimeZone || (c.country==='NG'?'Africa/Lagos':'UTC')});
+  const refresh = randomUUID();sellerOrderPages.set(refresh,{user,shopId:shop.id,filter,offset,...(!currentWindow?{end:windowEnd,current:false}:{}),expires:end+300000});
   return telegramReply(chat, shop.name + '\n' + (filter==='ACTIVE'?'Active orders · Pending, Ready to Ship and Shipped':filter==='ALL'?'All order statuses':shipmentStatuses[filter]) +
     '\n' + (currentWindow ? 'Current queue + recent orders + updates during ' : 'Updated during ') + dateLabel(windowStart) + ' – ' + dateLabel(windowEnd) + ' · 89 days\nPage ' + (offset/10+1) +
     '\n\n' + (buttons.length ? 'Tap an order for items, tracking and status. Use Next page for more orders or Older orders for earlier history.' : incomplete ? 'The order list could not be fully checked. Refresh orders to retry.' : 'No matching orders in the checked queues. Choose Older orders or another status.') +
@@ -1251,6 +1276,7 @@ async function processTelegramUpdate(incoming) {
   }
   const context=navigation.enter(user,action);
   if(callback&&typeof message.text==='string'&&Number.isInteger(message.message_id))context.messageId=message.message_id;
+  else if(!callback&&sellerTools.flows.has(user)&&!action.startsWith('/'))context.messageId=store.get('telegramMenu:'+user)?.messageId;
   return navigationContext.run(context,()=>processTelegramUpdateBody(incoming));
 }
 async function processTelegramUpdateBody(incoming) {

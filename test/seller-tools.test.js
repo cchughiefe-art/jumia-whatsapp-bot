@@ -76,13 +76,15 @@ test('new vendor dashboard shows twenty free alerts and WhatsApp setup; staff ne
   assert.equal(f.tools.billing.balance(other).available,0);
 });
 
-test('product search shows a photo and current stock, then submits a one-use confirmation', async t => {
+test('product search offers its photo on demand and current stock, then submits a one-use confirmation', async t => {
   const f = fixture(t); f.connect(user);
   await f.tools.handle(user, user, '', 'tools:search');
   await f.tools.handle(user, user, 'phone glass');
   await f.tools.handle(user, user, '', button(f, 'Phone glass'));
   assert.match(f.replies.at(-1).text, /Current stock 3/);
-  assert.equal(f.network.some(entry => entry.method === 'sendPhoto'), true);
+  assert.equal(f.network.some(entry => entry.method === 'sendPhoto'), false);
+  await f.tools.handle(user,user,'',button(f,'Product photo'));
+  assert.equal(f.network.filter(entry => entry.method === 'sendPhoto').length,1);
   await f.tools.handle(user, user, '', button(f, 'Change stock'));
   await f.tools.handle(user, user, '10');
   const confirmation = button(f, 'Confirm stock');
@@ -237,8 +239,8 @@ test('seller dashboards share a compact layout while names and settings stay iso
   f.connect(other, secondShop, 'Other Seller');
   await f.tools.menu(user, user);
   const first = f.replies.at(-1);
-  assert.equal(first.buttons.length, 5);
-  assert.equal(first.buttons.flat().length, 10);
+  assert.ok(first.buttons.every(row=>row.length<=2));
+  assert.ok(first.buttons.flat().some(b=>b.text.includes('Refresh dashboard')));
   assert.ok(first.buttons.flat().some(b => b.callback_data === 'tools:alertHistory'));
   assert.match(first.text, /Bright Accessories/);
   assert.doesNotMatch(first.text, /Other Seller/);
@@ -290,10 +292,43 @@ test('staff dashboard retains the layout without exposing owner settings', async
   f.store.set('sellerMembership:' + other, ['sellerShop:' + shopId]);
   await f.tools.menu(other, other);
   assert.match(f.replies.at(-1).text, /View-only access/);
-  assert.equal(f.replies.at(-1).buttons.flat().length, 8);
+  assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text.includes('Refresh dashboard')));
   assert.ok(!f.replies.at(-1).buttons.flat().some(b => b.callback_data === 'tools:alertHistory'));
   await f.tools.settings(other, other);
-  assert.ok(!f.replies.at(-1).buttons.flat().some(b => /Staff access|Disconnect|WhatsApp|administration/.test(b.text)));
+  assert.ok(!f.replies.at(-1).buttons.flat().some(b => /Staff access|Disconnect|WhatsApp|administration|Billing|review/.test(b.text)));
+});
+
+test('dashboard waiting-alert count excludes menu replies, other sellers and former shops',async t=>{
+  const f=fixture(t);f.connect(user);f.connect(other,secondShop);
+  f.store.replyQueued({chat_id:user,text:'Old menu reply'});
+  f.store.queueOrderReply({chat_id:user,text:'Pending order'},shopId,user,'ORDER-1');
+  f.store.queueOrderReply({chat_id:other,text:'Other owner'},secondShop,other,'ORDER-2');
+  f.store.trackAlert('former',secondShop,user,'Telegram','FORMER',Date.now());
+  await f.tools.menu(user,user);assert.match(f.replies.at(-1).text,/Telegram alerts: 1 order alerts waiting/);
+});
+
+test('stock validation preserves the quantity form so a corrected value can reach confirmation',async t=>{
+  const f=fixture(t);f.connect(user);
+  f.tools.flows.set(user,{kind:'quantity',value:{shopId,id:variantId,sku:'GLASS',label:'Phone glass'},expires:Date.now()+60000});
+  await f.tools.handle(user,user,'ten');assert.match(f.replies.at(-1).text,/stock total/);
+  assert.equal(f.tools.flows.get(user)?.kind,'quantity');
+  await f.tools.handle(user,user,'10');assert.match(f.replies.at(-1).text,/Stock 3 → 10/);
+  assert.ok(f.replies.at(-1).buttons.flat().some(b=>b.text==='Confirm stock update'));assert.equal(f.feeds.length,0);
+});
+
+test('summary and reminder switches can be turned off using buttons without changing the other setting',async t=>{
+  const f=fixture(t);f.connect(user);
+  await f.tools.handle(user,user,'','tools:digest8');await f.tools.handle(user,user,'','tools:remind4');
+  await f.tools.handle(user,user,'',button(f,'Turn daily summary off'));
+  assert.equal(f.store.get('sellerSchedule:'+user).time,null);assert.equal(f.store.get('sellerSchedule:'+user).remindHours,4);
+  await f.tools.handle(user,user,'',button(f,'Turn reminders off'));assert.equal(f.store.get('sellerSchedule:'+user).remindHours,null);
+});
+
+test('connection health distinguishes a service outage from a credential failure',async t=>{
+  const f=fixture(t);f.connect(user);let status=503;
+  f.api.orders=async function*(){throw Object.assign(Error('Unavailable'),{status});};
+  await f.tools.health(user,user);assert.match(f.replies.at(-1).text,/Shop A · temporarily unavailable/);assert.doesNotMatch(f.replies.at(-1).text,/Shop A · credentials need attention/);
+  status=401;await f.tools.health(user,user);assert.match(f.replies.at(-1).text,/credentials need attention/);
 });
 
 test('order queue buttons preserve shop and status scope', async t => {

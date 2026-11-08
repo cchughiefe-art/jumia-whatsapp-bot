@@ -97,6 +97,48 @@ test('long callback screens page in place and original action buttons appear aft
   assert.equal(h.replies.filter(row=>row.method==='sendMessage').length,0);
 });
 
+test('a newer menu supersedes a failed edit without dropping an independent order alert',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.editError('Temporary service issue',500);
+  await h.app.processTelegramUpdate(menuCallback('tools:orderMenu'));
+  h.app.store.queueOrderReply({chat_id:user,text:'New Jumia order · KEEP-ME'},shopA,user,'KEEP-ME');
+  await h.app.processTelegramUpdate(menuCallback('tools:settings',70,2));
+  const pending=h.app.store.db.prepare('SELECT body FROM telegram_replies ORDER BY id').all().map(r=>JSON.parse(h.app.store.unseal(r.body)));
+  assert.equal(pending.length,1);assert.match(pending[0].text,/Settings/);
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage'&&r.body.text.includes('KEEP-ME')).length,1);
+  h.editError(undefined);h.app.store.db.prepare('UPDATE telegram_replies SET available=0').run();await h.app.deliverTelegramReplies();
+  assert.match(h.replies.at(-1).body.text,/Settings/);assert.equal(h.replies.at(-1).body.message_id,70);
+  assert.ok(!('_menu' in h.replies.at(-1).body));assert.ok(!('_menuAccess' in h.replies.at(-1).body));
+});
+
+test('delayed progress and result delivery reuse one screen even before Telegram returns an id',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.realMessageIds();h.failTelegram();
+  const context={user,history:['home:menu']};
+  await h.app.navigationContext.run(context,async()=>{await h.app.telegramReply(user,'Searching…');await h.app.telegramReply(user,'Verified search results');});
+  assert.equal(h.app.store.db.prepare('SELECT COUNT(*) n FROM telegram_replies').get().n,1);
+  h.recoverTelegram();h.app.store.db.prepare('UPDATE telegram_replies SET available=0').run();await h.app.deliverTelegramReplies();
+  await h.app.navigationContext.run(context,()=>h.app.telegramReply(user,'Updated search results'));
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,1);
+  assert.equal(h.replies.at(-1).method,'editMessageText');assert.equal(h.replies.at(-1).body.message_id,900);
+});
+
+test('queued menus are discarded if shop access changes before delivery',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.editError('Unavailable',500);
+  await h.app.processTelegramUpdate(menuCallback('tools:orderMenu'));
+  h.app.store.set('sellerMembership:'+user,[]);h.editError(undefined);
+  h.app.store.db.prepare('UPDATE telegram_replies SET available=0').run();await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(r=>r.method==='editMessageText').length,1);
+  assert.equal(h.app.store.db.prepare('SELECT COUNT(*) n FROM telegram_replies').get().n,0);
+});
+
+test('text replies in a form edit its menu while unrelated background notices do not replace the active screen',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.realMessageIds();
+  await h.app.processTelegramUpdate(menuCallback('tools:support'));
+  await h.app.telegramReply(user,'Independent background notice');
+  await h.app.processTelegramUpdate({update_id:2,message:{from:{id:user},message_id:99,chat:{id:user,type:'private'},text:'Please help with a sample listing issue'}});
+  const last=h.replies.filter(r=>r.method==='editMessageText').at(-1);
+  assert.equal(last.body.message_id,70);assert.match(last.body.text,/Request saved/);
+});
+
 test('previously notified orders receive one durable cancellation update on both channels without another credit',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');let status='PENDING';
   const b=h.app.sellerTools.billing;h.app.store.set('billingAccount:'+user,{mode:'credits',trialEligible:true,createdAt:Date.now()-60000});
@@ -865,6 +907,23 @@ test('shipping queues use the updated-date window and paginate with user-bound l
   await h.app.sellerDashboard(user,user,next);
   assert.match(h.replies.at(-1).body.text,/Page 2/);
   assert.equal(h.replies.at(-1).body.reply_markup.inline_keyboard.flat().filter(b=>b.callback_data.startsWith('seller:item:')).length,2);
+  const refresh=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Refresh orders').callback_data;
+  await h.app.sellerDashboard(user,user,refresh);assert.match(h.replies.at(-1).body.text,/Page 2/);
+  assert.equal(h.replies.at(-1).body.reply_markup.inline_keyboard.flat().filter(b=>b.callback_data.startsWith('seller:item:')).length,2);
+});
+
+test('opening and refreshing an order edits its details without resending photos; the photo button is access scoped',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.setHandler(url=>url.pathname==='/orders'?Response.json({orders:[{id:orderId,number:'PHOTOS',shopId:shopA,status:'PENDING'}]}):Response.json({orderId,items:[item(shopA,{product:{name:'Phone glass',imageUrl:'https://ng.jumia.is/photo.jpg'}})]}));
+  await h.app.processTelegramUpdate(menuCallback('seller:orders:'+shopA+':PENDING'));
+  let keys=h.replies.filter(r=>r.method==='editMessageText').at(-1).body.reply_markup.inline_keyboard.flat();
+  await h.app.processTelegramUpdate(menuCallback(keys.find(b=>b.callback_data.startsWith('seller:item:')).callback_data,70,2));
+  keys=h.replies.filter(r=>r.method==='editMessageText').at(-1).body.reply_markup.inline_keyboard.flat();
+  await h.app.processTelegramUpdate(menuCallback(keys.find(b=>b.text.includes('Refresh shipment')).callback_data,70,3));
+  assert.equal(h.replies.filter(r=>r.method==='sendPhoto').length,0);
+  const photos=keys.find(b=>b.text==='🖼 Product photos').callback_data;
+  await h.app.processTelegramUpdate(menuCallback(photos,80,4,other));assert.equal(h.replies.filter(r=>r.method==='sendPhoto').length,0);
+  await h.app.processTelegramUpdate(menuCallback(photos,70,5));assert.equal(h.replies.filter(r=>r.method==='sendPhoto').length,1);
 });
 
 test('shipment details refresh status and queue WhatsApp transitions only for opted-in owners', async t => {
@@ -1242,6 +1301,12 @@ test('older order history and refresh preserve the status and date window with n
   assert.equal(queries[1].get('updatedBefore'),queries[0].get('updatedBefore'));
   assert.equal(queries[1].get('updatedAfter'),queries[0].get('updatedAfter'));
   assert.equal(queries[1].get('status'),'CANCELED');
+  const delivered=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Delivered').callback_data;
+  await h.app.sellerDashboard(user,user,delivered);
+  assert.equal(queries[2].get('updatedBefore'),queries[0].get('updatedBefore'));
+  assert.equal(queries[2].get('updatedAfter'),queries[0].get('updatedAfter'));
+  assert.equal(queries[2].get('status'),'DELIVERED');
+  assert.match(h.replies.at(-1).body.text,/Updated during \d{2} [A-Za-z]{3} \d{4}/);
 });
 
 test('current queues reconcile created-only orders, deduplicate searches and reject wrong shops or current statuses',async t=>{
