@@ -226,7 +226,7 @@ test('seller dashboards share a compact layout while names and settings stay iso
   await f.tools.menu(user, user);
   const first = f.replies.at(-1);
   assert.equal(first.buttons.length, 5);
-  assert.equal(first.buttons.flat().length, 9);
+  assert.equal(first.buttons.flat().length, 10);
   assert.ok(first.buttons.flat().some(b => b.callback_data === 'tools:alertHistory'));
   assert.match(first.text, /Bright Accessories/);
   assert.doesNotMatch(first.text, /Other Seller/);
@@ -239,6 +239,23 @@ test('seller dashboards share a compact layout while names and settings stay iso
   assert.ok(!f.replies.at(-1).buttons.flat().some(b => b.text.includes('Platform administration')));
   await f.tools.settings(owner, owner);
   assert.ok(f.replies.at(-1).buttons.flat().some(b => b.text.includes('Platform administration')));
+});
+
+test('billing UI submits claims without credits and requires owner bank verification plus confirmation',async t=>{
+  const f=fixture(t),b=f.tools.billing;f.connect(user);
+  b.saveBank(owner,'Test Bank | 0123456789 | Courage Test');b.enable(owner);b.account(user);
+  await f.tools.handle(user,user,'/billing');
+  await f.tools.handle(user,user,'',button(f,'500'));
+  const invoice=b.invoices(user)[0];assert.equal(invoice.credits,30);assert.equal(invoice.amount,500);
+  await f.tools.handle(user,user,'',button(f,'I have paid'));
+  await f.tools.handle(user,user,'CLAIM-123456');assert.equal(b.balance(user).available,0);
+  await f.tools.handle(owner,owner,'','tools:billingAdmin');await f.tools.handle(owner,owner,'',button(f,'Review NGN'));
+  await f.tools.handle(owner,owner,'',button(f,'Verify received'));
+  await f.tools.handle(owner,owner,'500 ACTUAL-BANK-123456');assert.equal(b.balance(user).available,0);
+  const confirm=button(f,'Confirm money received');
+  await f.tools.handle(other,other,'',confirm);assert.equal(b.balance(user).available,0);
+  await f.tools.handle(owner,owner,'',confirm);assert.equal(b.balance(user).available,30);
+  await f.tools.handle(owner,owner,'',confirm);assert.equal(b.balance(user).available,30);
 });
 
 test('staff dashboard retains the layout without exposing owner settings', async t => {

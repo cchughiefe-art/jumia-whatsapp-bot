@@ -32,6 +32,40 @@ const user = '200';
 const other = '300';
 const owner = '100';
 
+test('manual credit approval resumes parked order alerts and bills once across Telegram and WhatsApp',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const b=h.app.sellerTools.billing;
+  b.saveBank(owner,'Test Bank | 0123456789 | Courage Test');b.enable(owner);b.account(user);
+  h.app.store.set('billingAccount:'+user,{mode:'credits',createdAt:Date.now()-60000});
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});
+  h.setHandler(url=>url.pathname==='/orders'?Response.json({orders:[{id:orderId,number:'BILLED-ONCE',shopIds:[shopA],createdAt:new Date().toISOString()}]}):url.pathname==='/orders/items'?Response.json({orderId,items:[item()]}):Response.json({shops:[]}));
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.ok(!h.sent.some(row=>row.text?.includes('BILLED-ONCE')));
+  assert.ok(!h.replies.some(row=>row.body?.text?.includes('BILLED-ONCE')));
+  assert.ok(h.app.store.alertHistory(user).every(row=>row.state==='awaiting_credit'));
+  await h.dispatch([{text:'/billing'}]);assert.match(h.replies.at(-1).body.text,/NGN 500 for 30 orders/);
+  const i=b.create(user,'bundle');b.report(user,i.id,'CLAIM-123456');assert.equal(b.balance(user).available,0);
+  b.approve(owner,i.id,'BANK-VERIFIED-123456',500);
+  await h.app.deliverTelegramReplies();await h.app.deliverSellerNotifications();
+  assert.equal(b.balance(user).used,1);assert.equal(b.balance(user).available,29);
+  assert.equal(h.sent.filter(row=>row.text?.includes('BILLED-ONCE')).length,1);
+  assert.equal(h.replies.filter(row=>row.body?.text?.includes('BILLED-ONCE')).length,1);
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();assert.equal(b.balance(user).used,1);
+});
+
+test('WhatsApp failure reserves no completed charge and Telegram acceptance consumes the shared order credit once',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const b=h.app.sellerTools.billing;
+  b.saveBank(owner,'Test Bank | 0123456789 | Courage Test');b.enable(owner);b.account(user);
+  h.app.store.set('billingAccount:'+user,{mode:'credits',createdAt:Date.now()-60000});
+  const i=b.create(user,'single');b.report(user,i.id,'CLAIM-123456');b.approve(owner,i.id,'BANK-REAL-123456',20);
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});
+  h.setHandler(url=>url.pathname==='/orders'?Response.json({orders:[{id:orderId,number:'RETRY-ONCE',shopIds:[shopA],createdAt:new Date().toISOString()}]}):url.pathname==='/orders/items'?Response.json({orderId,items:[item()]}):Response.json({shops:[]}));
+  const send=h.app.wa.send.bind(h.app.wa);h.app.wa.send=async()=>{throw Error('Offline');};
+  await h.app.scanSellerAlerts();assert.equal(b.balance(user).used,0);assert.equal(b.balance(user).held,1);
+  await h.app.deliverTelegramReplies();assert.equal(b.balance(user).used,1);assert.equal(b.balance(user).held,0);
+  h.app.wa.send=send;h.app.store.db.prepare('UPDATE notifications SET available=0').run();
+  await h.app.deliverSellerNotifications();assert.equal(b.balance(user).used,1);assert.equal(b.balance(user).available,0);
+});
+
 test('Ready to Ship today fallback queues both channels and persists accepted history without duplicates',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');
   h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});

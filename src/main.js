@@ -95,9 +95,10 @@ async function deliverTelegramReplies() {
     for(let pass=0;pass<20;pass++) {
       const due=store.pendingReplies();if(!due.length)break;
       await Promise.allSettled(due.map(row=>telegramReplyWorkers.submit(row.tenant,async()=>{
-        if (!store.orderReplyAuthorized(row.id, row.body.chat_id)) { store.cancelOrderReply(row.id); return; }
-        try {await telegram('sendMessage',row.body);store.replyDone(row.id);operations.success('telegramDelivery');if(/^(New|Recovered) Jumia order/.test(row.body.text))console.log('Telegram order alert accepted');}
-        catch(error){store.replyFailed(row.id,error.status);operations.fail('telegramDelivery',error);}
+        if (!store.orderReplyAuthorized(row.id, row.body.chat_id)) { store.cancelOrderReply(row.id); sellerTools.billing.releaseIfTerminal('telegram:'+row.id); return; }
+        const billing=sellerTools.billing.begin('telegram:'+row.id);if(!billing.allowed)return;
+        try {await telegram('sendMessage',row.body);store.transaction(()=>{store.replyDone(row.id);sellerTools.billing.finish(billing);});operations.success('telegramDelivery');if(/^(New|Recovered) Jumia order/.test(row.body.text))console.log('Telegram order alert accepted');}
+        catch(error){store.replyFailed(row.id,error.status);sellerTools.billing.releaseIfTerminal('telegram:'+row.id);operations.fail('telegramDelivery',error);}
       })));
     }
   } finally {deliveringReplies=false;}
@@ -869,14 +870,14 @@ async function scanSellerAlerts() {
               if (!store.get(telegramSeen)) {
                 const characters = Array.from(text);
                 for (let offset = 0; offset < characters.length; offset += 1800)
-                  store.queueOrderReply({ chat_id: shop.owner, text: characters.slice(offset, offset + 1800).join('') }, id, shop.owner, order.number || order.id);
+                  store.queueOrderReply({ chat_id: shop.owner, text: characters.slice(offset, offset + 1800).join('') }, id, shop.owner, order.number || order.id, {orderId:order.id,createdAt:order.createdAt});
                 store.set(telegramSeen, true);
                 diagnostic.telegramQueued++;
               }
               const currentDestination = store.get('sellerAlert:account:' + shop.owner)?.jid || store.get(key)?.jid ||
                 (shop.legacy && !store.get('legacyAlertsDisabled') ? c.ownerPhone + '@s.whatsapp.net' : undefined);
               if (jid && currentDestination === jid && !store.get(seen)) {
-                store.queueNotification(seen, id, { owner: shop.owner, jid, text, orderNumber: order.number || order.id, photos: [...photos.values()] });
+                store.queueNotification(seen, id, { owner: shop.owner, jid, text, orderNumber: order.number || order.id, billing:{orderId:order.id,createdAt:order.createdAt}, photos: [...photos.values()] });
                 store.set(seen, true);
                 diagnostic.whatsappQueued++;
               }
@@ -924,18 +925,20 @@ async function deliverSellerNotifications() {
     const recipient = store.get('sellerAlert:' + notice.tenant);
     const watchActive = !notice.payload.watchOrderId || (store.get('shipmentWatches') || []).some(w => w.shopId === notice.tenant && w.orderId === notice.payload.watchOrderId && w.owner === notice.payload.owner && w.expires > Date.now());
     if (!watchActive || !current || current.owner !== notice.payload.owner || recipient?.jid !== notice.payload.jid) {
-      store.completeNotification(notice.id, 'cancelled'); continue;
+      store.completeNotification(notice.id, 'cancelled'); sellerTools.billing.releaseIfTerminal('whatsapp:'+notice.id); continue;
     }
+    const billing=sellerTools.billing.begin('whatsapp:'+notice.id);if(!billing.allowed)continue;
     try {
       await wa.send(notice.payload.text, recipient.jid);
       store.transaction(() => {
         store.completeNotification(notice.id);
+        sellerTools.billing.finish(billing);
         const photos = store.get('whatsappPhotoQueue') || [];
         store.set('whatsappPhotoQueue', [...photos, ...(notice.payload.photos || []).map(photo => ({ ...photo, jid: recipient.jid, shopId: notice.tenant, owner: current.owner, attempts: 0 }))]);
       });
       operations.success('sellerAlertDelivery');
       console.log('WhatsApp seller alert accepted');
-    } catch (error) { store.failNotification(notice.id, failureCode(error)); operations.fail('sellerAlertDelivery', error); }
+    } catch (error) { store.failNotification(notice.id, failureCode(error)); sellerTools.billing.releaseIfTerminal('whatsapp:'+notice.id); operations.fail('sellerAlertDelivery', error); }
   }
   } finally {sendingSellerNotices=false;}
 }

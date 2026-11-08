@@ -4,6 +4,8 @@ import { ProductManager } from './product-manager.js';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { arrangeLabels } from './label-layouts.js';
 import { apiDate } from './jumia.js';
+import { Billing } from './billing.js';
+import { BillingUI } from './billing-ui.js';
 
 const digest = text => createHash('sha256').update(text).digest('hex');
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -15,6 +17,8 @@ const community = { name: 'Community', shops: 50, staff: 20, days: 0, price: 0 }
 export class SellerTools {
   constructor(deps) {
     Object.assign(this, deps); this.catalog = new ProductManager(this); this.flows = new Map(); this.links = new Map(); this.nextCheck = 0; this.feedOffset = 0;
+    this.billing = new Billing(this.store, this.owner);
+    this.billingUI = new BillingUI(this);
     if (!this.store.get('serviceBillingMigrated')) {
       this.store.transaction(() => {
         for (const { k } of this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerMembership:%'").all()) {
@@ -38,6 +42,7 @@ export class SellerTools {
     this.store.set('serviceActivity', [{ at: Date.now(), user, shopId, action, detail: String(detail).slice(0, 200) }, ...entries].slice(0, 500));
   }
   plan(user) {
+    this.billing.account(user);
     const plans = this.store.get('servicePlans') || {};
     let subscription = this.store.get('subscription:' + user);
     if (!subscription) {
@@ -113,7 +118,7 @@ export class SellerTools {
       [...row('⏳ Pending', 'pending'), ...row('🚚 Ready to ship', 'ready')],
       [...row('📦 Orders', 'orderMenu'), ...row('🛍 Products', 'catalog')],
       [...row('🖨 Shipping labels', 'labels'), ...row('📋 Activity', 'history')],
-      ...(owned.length ? [row('🔔 Alert delivery history', 'alertHistory')] : []),
+      ...(owned.length ? [[...row('🔔 Alert history', 'alertHistory'), ...row('💳 Billing', 'billing')]] : []),
       [...row('⚙️ Settings', 'settings'), ...row('💬 Help', 'help')]
     ]);
   }
@@ -121,7 +126,7 @@ export class SellerTools {
     const owns = (await this.shops(user)).some(shop => shop.owner === user);
     if (!owns) return this.reply(chat, 'Only shop owners can view alert delivery history.', [home]);
     const rows = this.store.alertHistory(user, 11, offset);
-    const labels = { pending:'Queued · retrying automatically', sent:'Accepted by service', dead:'Failed · needs attention', cancelled:'Cancelled · destination/access changed' };
+    const labels = { pending:'Queued · retrying automatically', awaiting_credit:'Waiting for order credits', sent:'Accepted by service', dead:'Failed · needs attention', cancelled:'Cancelled · destination/access changed' };
     const text = rows.slice(0,10).map(entry => entry.shopName + ' · ' + entry.orderNumber + '\n' + entry.channel + ': ' + (labels[entry.state] || entry.state) +
       '\n' + new Date(entry.updated).toLocaleString('en-GB', {timeZone:'Africa/Lagos'}) + ' WAT' +
       (entry.code ? '\nLast issue: ' + entry.code : '')).join('\n\n');
@@ -137,7 +142,7 @@ export class SellerTools {
     const shops = await this.shops(user), owns = shops.some(shop => shop.owner === user);
     return this.reply(chat, '⚙️ Settings\n\nManage your connections and preferences.', [
       ...(owns ? [row('📱 WhatsApp alerts', 'whatsapp'), row('🔔 Summaries and reminders', 'schedule'), row('👥 Staff access', 'staff'), row('📍 Preferred drop-off centre', 'dropoff')] : []),
-      row('🩺 Connection status', 'health'), row('⚠️ Operations needing review', 'review'), row('Privacy and delete account', 'privacy'),
+      row('💳 Billing and order credits', 'billing'), row('🩺 Connection status', 'health'), row('⚠️ Operations needing review', 'review'), row('Privacy and delete account', 'privacy'),
       ...(owns ? [row('🔗 Connect another shop', 'connect'), row('💳 My plan', 'plans'), row('Disconnect a shop', 'disconnect')] : []),
       ...(user === this.owner ? [row('🔐 Platform administration', 'admin')] : []), home
     ]);
@@ -415,6 +420,7 @@ export class SellerTools {
       (entry.replies.length ? '\nLatest reply ' + entry.replies.at(-1).message : '')).join('\n\n') || 'No support requests.', [home]);
   }
   async plans(user, chat) {
+    if(this.billing.account(user).mode==='credits')return this.billingUI.page(user,chat);
     const current = this.plan(user), plans = Object.values(this.store.get('servicePlans') || {});
     return this.reply(chat, 'Your plan ' + current.name + '\nShop limit ' + current.shops + ' · Staff per shop ' + current.staff +
       '\nExpiry ' + (current.expires ? new Date(current.expires).toLocaleDateString('en-GB') : 'ongoing') +
@@ -430,7 +436,7 @@ export class SellerTools {
     const open = (this.store.get('supportTickets') || []).filter(entry => entry.status === 'open').length;
     return this.reply(chat, 'Admin overview\nSeller/staff accounts ' + memberships.length + '\nConnected shops ' + shops.length +
       '\nOpen support requests ' + open + '\nQueued updates ' + this.store.db.prepare("SELECT COUNT(*) n FROM kv WHERE k LIKE 'serviceNotice:%' OR k LIKE 'supportNotice:%'").get().n + '\nPending owner notices ' + this.store.db.prepare('SELECT COUNT(*) n FROM outbox').get().n + '\nWhatsApp ' + (this.wa.online ? 'connected' : 'offline') +
-      '\n\n/plan_set NAME SHOP_LIMIT STAFF_LIMIT DAYS PRICE_NGN\n/default_plan NAME\n/grant_plan TELEGRAM_ID NAME\n/reply_ticket TICKET_ID MESSAGE\n/close_ticket TICKET_ID', [row('Support inbox', 'tickets'), home]);
+      '\n\n/plan_set NAME SHOP_LIMIT STAFF_LIMIT DAYS PRICE_NGN\n/default_plan NAME\n/grant_plan TELEGRAM_ID NAME\n/reply_ticket TICKET_ID MESSAGE\n/close_ticket TICKET_ID', [row('Billing administration','billingAdmin'), row('Support inbox', 'tickets'), home]);
   }
   async demo(chat, step = 'home') {
     const text = { home: 'Demo shop\nSample data for a prospective seller. Choose a task to try.',
@@ -447,7 +453,7 @@ export class SellerTools {
   async handle(user, chat, input, action = '', callbackId, updateId) {
     const join = input.match(/^\/(?:join\s+|start\s+invite_)([a-f0-9]{24})$/);
     const toolAction = action.startsWith('tools:');
-    const command = input.match(/^\/(digest|remind|plan_set|default_plan|grant_plan|reply_ticket|close_ticket)(?:\s+(.*))?$/s);
+    const command = input.match(/^\/(digest|remind|plan_set|default_plan|grant_plan|reply_ticket|close_ticket|billing|billing_bank)(?:\s+(.*))?$/s);
     if (action && !toolAction) this.flows.delete(user);
     const flow = this.flows.get(user);
     const legacyStaff = this.config.shopId && (this.store.get('staff:' + this.config.shopId) || []).some(entry => entry.id === user);
@@ -459,6 +465,7 @@ export class SellerTools {
     if (toolAction) this.flows.delete(user);
     if (action && callbackId) await this.telegram('answerCallbackQuery', { callback_query_id: callbackId }).catch(() => {});
     try {
+      if(await this.billingUI.handle(user,chat,input,action))return true;
       if (join) { await this.join(user, chat, join[1]); return true; }
       if (newStart || dashboardNav) { if(input==='/cancel')this.cancel?.(user);await this.menu(user, chat); return true; }
       if (command) { await this.command(user, chat, command[1], command[2] || ''); return true; }
@@ -499,7 +506,7 @@ export class SellerTools {
       else if (operation === 'settings') await this.settings(user, chat);
       else if (operation === 'alertHistory') await this.alertHistory(user, chat, /^\d{1,5}$/.test(key || '') ? Number(key) : 0);
       else if (operation === 'privacy') {
-        await this.reply(chat,'Privacy and live-data deletion\nDisconnect removes a shop connection. Delete account also removes your live bot drafts, cached labels, alerts and memberships. It does not delete Jumia listings or orders. Security audit records are retained for 180 days; backup snapshots expire separately after 14 automatic snapshots. Previously sent Telegram/WhatsApp messages cannot be recalled by this deletion.',[...(user!==this.owner?[this.choice(user,'eraseAccount',{},'Delete my live bot account')]:[]),home]);
+        await this.reply(chat,'Privacy and live-data deletion\nDisconnect removes a shop connection. Delete account also removes your live bot drafts, cached labels, alerts and memberships. It does not delete Jumia listings or orders. Resolve any remaining order-credit balance before deletion. Live billing records are removed; hashed payment-reference markers remain to prevent duplicate credit. Security audit records are retained for 180 days; backup snapshots expire separately after 14 automatic snapshots. Previously sent Telegram/WhatsApp messages cannot be recalled by this deletion.',[...(user!==this.owner?[this.choice(user,'eraseAccount',{},'Delete my live bot account')]:[]),home]);
       } else if (operation === 'eraseAccount') {
         const link=this.links.get(key);if(user===this.owner||!link||link.user!==user||link.kind!=='eraseAccount'||link.expires<=Date.now())throw Error('Deletion link expired.');
         const code=this.store.stage(user,{kind:'eraseAccount'});

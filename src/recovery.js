@@ -65,6 +65,9 @@ try {
       "telegram_jobs",
       "telegram_replies",
       "write_operations",
+      "alert_deliveries",
+      "billing_invoices",
+      "billing_order_usage",
     ])
       for (const row of recovered.db
         .prepare("SELECT body FROM " + table)
@@ -86,3 +89,4 @@ try {
   await rm(destination, { recursive: true, force: true });
   throw error;
 }
+

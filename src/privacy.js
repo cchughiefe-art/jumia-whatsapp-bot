@@ -1,5 +1,7 @@
 // Live-data deletion is separate from disconnect. Audit and backup retention is disclosed to the user.
 export function eraseSeller(store, user) {
+  const credits=store.db.prepare('SELECT available,held FROM billing_credits WHERE user=?').get(user);
+  if(credits && credits.available+credits.held>0)throw Error('Your account still has order credits or reserved alerts. Contact support to resolve the balance before deleting your account.');
   const owned = store.db
     .prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%'")
     .all()
@@ -47,6 +49,8 @@ export function eraseSeller(store, user) {
           `labelSheet:${user}`,
           `productDraft:${user}`,
           `subscription:${user}`,
+          `billingAccount:${user}`,
+          `billingLow:${user}`,
           `sellerSchedule:${user}`,
           `sellerAlert:account:${user}`,
         ].includes(k) ||
@@ -114,6 +118,9 @@ export function eraseSeller(store, user) {
       ),
     );
     store.db.prepare('DELETE FROM alert_deliveries WHERE owner=?').run(user);
+    for(const table of ['billing_invoices','billing_order_usage','billing_credits'])store.db.prepare('DELETE FROM '+table+' WHERE user=?').run(user);
+    // Retain a hashed deduplication marker without the seller or invoice link.
+    store.db.prepare("UPDATE billing_payments SET user='',invoice_id=reference_digest WHERE user=?").run(user);
     for (const id of ownedIds) {
       store.db.prepare("DELETE FROM notifications WHERE tenant=?").run(id);
       store.db.prepare('DELETE FROM alert_deliveries WHERE tenant=?').run(id);

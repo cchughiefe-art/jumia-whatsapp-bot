@@ -91,6 +91,9 @@ export async function verifiedBackup(
         "telegram_jobs",
         "telegram_replies",
         "write_operations",
+        "alert_deliveries",
+        "billing_invoices",
+        "billing_order_usage",
       ])
         for (const row of check.prepare("SELECT body FROM " + table).iterate())
           JSON.parse(store.unseal(row.body));
@@ -152,3 +155,4 @@ export function operationsHandler({ operations, token, status }) {
     );
   };
 }
+

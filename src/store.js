@@ -55,6 +55,11 @@ export class Store {
         body TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
         created INTEGER NOT NULL, updated INTEGER NOT NULL, code TEXT);
       CREATE INDEX IF NOT EXISTS alert_deliveries_owner ON alert_deliveries(owner,updated DESC);
+      CREATE TABLE IF NOT EXISTS billing_invoices (id TEXT PRIMARY KEY,user TEXT NOT NULL,state TEXT NOT NULL,body TEXT NOT NULL,created INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS billing_invoices_user ON billing_invoices(user,created DESC);
+      CREATE TABLE IF NOT EXISTS billing_credits (user TEXT PRIMARY KEY,available INTEGER NOT NULL DEFAULT 0,held INTEGER NOT NULL DEFAULT 0,used INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS billing_order_usage (id TEXT PRIMARY KEY,user TEXT NOT NULL,state TEXT NOT NULL,body TEXT NOT NULL,created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS billing_payments (reference_digest TEXT PRIMARY KEY,invoice_id TEXT NOT NULL UNIQUE,user TEXT NOT NULL);
     `);
     // Migrate legacy notices transactionally; preserve the routing prefix without exposing the body.
     this.transaction(() => {
@@ -278,13 +283,13 @@ export class Store {
         .run(id, tenant, this.seal(JSON.stringify(payload)), now, now)
         .changes === 1
     );
-    if (added && payload.owner) this.trackAlert('whatsapp:' + id, tenant, payload.owner, 'WhatsApp', payload.orderNumber, now);
+    if (added && payload.owner) this.trackAlert('whatsapp:' + id, tenant, payload.owner, 'WhatsApp', payload.orderNumber, now, payload.billing);
     return added;
     });
   }
-  trackAlert(id, tenant, owner, channel, orderNumber, now = Date.now()) {
+  trackAlert(id, tenant, owner, channel, orderNumber, now = Date.now(), billing) {
     this.db.prepare('INSERT OR IGNORE INTO alert_deliveries(id,tenant,owner,channel,body,state,created,updated) VALUES (?,?,?,?,?,?,?,?)')
-      .run(id, tenant, owner, channel, this.seal(JSON.stringify({ orderNumber: String(orderNumber || 'Order update').slice(0,80) })), 'pending', now, now);
+      .run(id, tenant, owner, channel, this.seal(JSON.stringify({ orderNumber: String(orderNumber || 'Order update').slice(0,80), ...(billing ? {billing} : {}) })), 'pending', now, now);
   }
   updateAlert(id, state, code = null) {
     this.db.prepare('UPDATE alert_deliveries SET state=?,updated=?,attempts=attempts+1,code=? WHERE id=?')
@@ -301,10 +306,10 @@ export class Store {
         catch { return []; }
       });
   }
-  queueOrderReply(body, tenant, owner, orderNumber) {
+  queueOrderReply(body, tenant, owner, orderNumber, billing) {
     return this.transaction(() => {
       const id = this.replyQueued(body);
-      this.trackAlert('telegram:' + id, tenant, owner, 'Telegram', orderNumber);
+      this.trackAlert('telegram:' + id, tenant, owner, 'Telegram', orderNumber, Date.now(), billing);
       return id;
     });
   }
