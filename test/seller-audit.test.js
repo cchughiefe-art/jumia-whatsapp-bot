@@ -1,5 +1,6 @@
 import { BulkFulfillment } from '../src/bulk-fulfillment.js';
 import { CancellationAlerts } from '../src/cancellations.js';
+import { TelegramPanels, editFailure } from '../src/telegram-panels.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Navigation } from '../src/navigation.js';
 import { orderMightBelong, verifiedOrder, orderQueuePages } from '../src/orders.js';
@@ -32,6 +33,69 @@ const providerId = '77777777-7777-7777-7777-777777777777';
 const user = '200';
 const other = '300';
 const owner = '100';
+
+const menuCallback=(action,messageId=70,update=1,who=user)=>({update_id:update,callback_query:{id:'callback-'+update,from:{id:who},data:action,message:{message_id:messageId,text:'Existing bot menu',chat:{id:who,type:'private'}}}});
+
+test('Telegram menu buttons edit the tapped screen and Back keeps the same message',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  await h.app.processTelegramUpdate(menuCallback('tools:orderMenu'));
+  let edits=h.replies.filter(row=>row.method==='editMessageText');assert.equal(edits.length,1);assert.equal(edits[0].body.message_id,70);assert.match(edits[0].body.text,/Orders/);
+  const back=edits[0].body.reply_markup.inline_keyboard.flat().find(b=>b.text==='⬅️ Back').callback_data;
+  await h.app.processTelegramUpdate(menuCallback(back,70,2));
+  edits=h.replies.filter(row=>row.method==='editMessageText');assert.equal(edits.length,2);assert.equal(edits[1].body.message_id,70);
+  assert.equal(h.replies.filter(row=>row.method==='sendMessage').length,0);
+});
+
+test('a deleted Telegram menu creates one replacement and later callbacks use its message id',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.realMessageIds();h.editError('Bad Request: message to edit not found');
+  await h.app.processTelegramUpdate(menuCallback('tools:orderMenu'));
+  assert.equal(h.replies.filter(row=>row.method==='sendMessage').length,1);
+  h.editError(undefined);await h.app.processTelegramUpdate(menuCallback('tools:settings',70,2));
+  assert.equal(h.replies.filter(row=>row.method==='sendMessage').length,1);
+  assert.equal(h.replies.filter(row=>row.method==='editMessageText').at(-1).body.message_id,900);
+});
+
+test('unchanged Telegram edits succeed without a duplicate message or a retry',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.editError('Bad Request: message is not modified: specified new message content is exactly the same');
+  await h.app.processTelegramUpdate(menuCallback('tools:orderMenu'));
+  assert.equal(h.replies.filter(row=>row.method==='editMessageText').length,1);assert.equal(h.replies.filter(row=>row.method==='sendMessage').length,0);
+  assert.equal(h.app.store.db.prepare('SELECT COUNT(*) n FROM telegram_replies').get().n,0);
+});
+
+test('transient edit failures retain the edit target in the durable queue and retry without sending a new message',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.editError('Temporary service error',500);
+  await h.app.processTelegramUpdate(menuCallback('tools:orderMenu'));
+  const pending=h.app.store.pendingReplies(Date.now()+60000);assert.equal(pending.length,1);assert.equal(pending[0].body.message_id,70);
+  h.editError(undefined);h.app.store.db.prepare('UPDATE telegram_replies SET available=0').run();await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(row=>row.method==='editMessageText').length,2);assert.equal(h.replies.filter(row=>row.method==='sendMessage').length,0);
+});
+
+test('automatic search progress can update its newly created screen while independent order alerts stay separate',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.realMessageIds();
+  await h.app.navigationContext.run({user,history:['home:menu']},async()=>{
+    await h.app.telegramReply(user,'Searching…');await h.app.telegramReply(user,'Choose a verified category');
+  });
+  assert.equal(h.replies.filter(row=>row.method==='sendMessage').length,1);
+  assert.equal(h.replies.find(row=>row.method==='editMessageText').body.message_id,900);
+  h.app.store.queueOrderReply({chat_id:user,text:'New Jumia order · INDEPENDENT'},shopA,user,'INDEPENDENT');
+  await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(row=>row.method==='sendMessage').length,2);assert.match(h.replies.at(-1).body.text,/INDEPENDENT/);
+});
+
+test('long callback screens page in place and original action buttons appear after the complete text',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  await h.app.navigationContext.run({user,messageId:70,history:['home:menu']},()=>h.app.telegramReply(user,'REPORT '.repeat(1000),[[{text:'Confirm action',callback_data:'example:confirm'}]]));
+  let body=h.replies.filter(row=>row.method==='editMessageText').at(-1).body;
+  assert.match(body.text,/Page 1\//);assert.ok(!body.reply_markup.inline_keyboard.flat().some(b=>b.text==='Confirm action'));
+  let update=2;
+  while(body.reply_markup.inline_keyboard.flat().some(b=>b.text==='Next text')){
+    const next=body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Next text').callback_data;
+    await h.app.processTelegramUpdate(menuCallback(next,70,update++));body=h.replies.filter(row=>row.method==='editMessageText').at(-1).body;
+    assert.equal(body.message_id,70);assert.ok(body.text.length<=4096);
+  }
+  assert.ok(body.reply_markup.inline_keyboard.flat().some(b=>b.text==='Confirm action'));
+  assert.equal(h.replies.filter(row=>row.method==='sendMessage').length,0);
+});
 
 test('previously notified orders receive one durable cancellation update on both channels without another credit',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');let status='PENDING';
@@ -251,7 +315,7 @@ function harness(t, realLimiter = false) {
   const sent = [], replies = [], calls = [], logs = [];
   let handler = async () => Response.json({});
   let context;
-  let failTelegram = false;
+  let failTelegram = false,editError,realIds=false,nextMessageId=900;
   const fetcher = async (url, options = {}) => {
     const value = String(url);
     if (value.startsWith('https://api.telegram.org/')) {
@@ -259,11 +323,12 @@ function harness(t, realLimiter = false) {
       if (failTelegram && method === 'sendMessage') throw new TypeError('network failure');
       const body = options.body instanceof FormData ? options.body : JSON.parse(options.body);
       replies.push({ method, body });
+      if(method==='editMessageText'&&editError)return Response.json({ok:false,description:editError.description},{status:editError.status});
       if (method === 'getUpdates') {
         context.audit.stop.abort();
         return Response.json({ ok: true, result: [] });
       }
-      return Response.json({ ok: true, result: true });
+      return Response.json({ ok: true, result: method==='sendMessage'&&realIds?{message_id:nextMessageId++}:true });
     }
     calls.push({ url: new URL(url), options });
     return handler(new URL(url), options);
@@ -279,7 +344,7 @@ function harness(t, realLimiter = false) {
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
   }
   context = vm.createContext({
-    BulkFulfillment, CancellationAlerts, AsyncLocalStorage, Navigation, orderMightBelong, verifiedOrder, orderQueuePages, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
+    BulkFulfillment, CancellationAlerts, TelegramPanels, editFailure, AsyncLocalStorage, Navigation, orderMightBelong, verifiedOrder, orderQueuePages, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
     resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
     fetch: fetcher, delay: async () => {}, WhatsApp: WA,
     console: { error: (...args) => logs.push(args), log: () => {} },
@@ -291,7 +356,7 @@ function harness(t, realLimiter = false) {
     store, api, wa, c, stop: telegramStop, pollTelegram, processTelegramUpdate, configureAccountAlerts,
     configureSellerAlerts, scanSellerAlerts, deliverSellerNotifications, deliverOrderPhotos, deliverOrderNotices,
     sellerDashboard, recoverWriteFeeds, deliverTelegramReplies, scanShipmentWatches, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment, handleStock, stockState:()=>stockFlow,
-    fulfillmentSessions, sendWhatsAppNotice, itemMoney, sellerTools, cancellationAlerts
+    fulfillmentSessions, sendWhatsAppNotice, itemMoney, sellerTools, cancellationAlerts, telegramReply, navigationContext, telegramPanels
   };`, context);
   const app = context.audit;
   app.store.set('oauth', { access_token: 'owner-access', refresh_token: 'owner-refresh', expiresAt: Date.now() + 3600000 });
@@ -323,7 +388,7 @@ function harness(t, realLimiter = false) {
     };
     await app.pollTelegram();
   }
-  return { app, connect, sent, replies, calls, logs, dispatch, dir, failTelegram: () => { failTelegram = true; }, recoverTelegram: () => { failTelegram = false; }, setHandler: fn => { handler = fn; } };
+  return { app, connect, sent, replies, calls, logs, dispatch, dir, realMessageIds:()=>{realIds=true;},editError:(description,status=400)=>{editError=description?{description,status}:undefined;},failTelegram: () => { failTelegram = true; }, recoverTelegram: () => { failTelegram = false; }, setHandler: fn => { handler = fn; } };
 }
 
 function item(shop = shopA, extra = {}) {

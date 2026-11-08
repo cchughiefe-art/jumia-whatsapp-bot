@@ -99,6 +99,12 @@ See [production operations and acceptance](docs/OPERATIONS.md) for durable shop 
 
 The service now uses seller-isolated workers, durable Telegram intake/text replies, independent background services, a write-recovery ledger and permission-aware cached documents. See [v2 architecture, upgrade and acceptance](docs/REBUILD-V2.md). Deploy the updated root supervisor once; preserve the existing encryption key and database. Database schema 2 deliberately rejects unsafe older readers.
 
+### Telegram menus update in place
+
+Button-driven screens use Telegram's `editMessageText` to replace the text and inline keyboard of the menu being used. Responses from one interaction share the same screen, including automatic catalog-search progress/results. New order/cancellation alerts, background notices, photos and documents continue as independent messages. Text beyond Telegram's message limit becomes a paginated screen instead of a burst of messages; original action/confirmation buttons appear on the last text page, with Back/Dashboard navigation available throughout. Cached text pages expire after ten minutes and recheck the user's shop/staff access.
+
+Queued edits retain their target through transport failures/restart. Telegram's unchanged-message response counts as success. A missing or uneditable menu opens a replacement; subsequent responses can use that replacement. Network/server/rate-limit errors retry the existing edit rather than generating duplicate menu messages. Order delivery history and order-credit consumption remain separate from menu transport. Previously queued sends from an older release still send normally.
+
 
 ### Order alert delivery history
 

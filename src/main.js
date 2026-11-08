@@ -1,5 +1,6 @@
 import { BulkFulfillment } from './bulk-fulfillment.js';
 import { CancellationAlerts } from './cancellations.js';
+import { TelegramPanels, editFailure } from './telegram-panels.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Navigation } from './navigation.js';
 import { orderMightBelong, verifiedOrder, orderQueuePages } from './orders.js';
@@ -73,6 +74,11 @@ async function telegram(method, body) {
   if (!response.ok) {
     const error = new Error('Telegram HTTP ' + response.status);
     error.status = response.status;
+    if(method==='editMessageText'&&response.status===400) {
+      const details=await response.json().catch(()=>null),reason=editFailure(details?.description);
+      if(reason==='unchanged')return true;
+      if(reason==='unavailable')error.editUnavailable=true;
+    }
     if (response.status === 429) {
       const details = await response.json().catch(() => null);
       const retry = Number(details?.parameters?.retry_after);
@@ -88,6 +94,11 @@ async function telegram(method, body) {
 let deliveringReplies = false;
 const navigation = new Navigation();
 const navigationContext = new AsyncLocalStorage();
+const telegramPanels=new TelegramPanels({access:user=>createHash('sha256').update(JSON.stringify([
+  user===telegramOwner,
+  (store.get('sellerMembership:'+user)||[]).map(key=>{const shop=store.get(key);return shop?[shop.id,shop.owner,shop.staff?.[user],shop.credentialKey]:[key];}),
+  (store.get('staff:'+c.shopId)||[]).find(staff=>staff.id===user)
+])).digest('hex')});
 const telegramReplyWorkers=new TenantExecutor({concurrency:4,capacity:100});
 async function deliverTelegramReplies() {
   if (deliveringReplies) return;
@@ -98,22 +109,43 @@ async function deliverTelegramReplies() {
       await Promise.allSettled(due.map(row=>telegramReplyWorkers.submit(row.tenant,async()=>{
         if (!store.orderReplyAuthorized(row.id, row.body.chat_id)) { store.cancelOrderReply(row.id); sellerTools.billing.releaseIfTerminal('telegram:'+row.id); return; }
         const billing=sellerTools.billing.begin('telegram:'+row.id);if(!billing.allowed)return;
-        try {await telegram('sendMessage',row.body);store.transaction(()=>{store.replyDone(row.id);sellerTools.billing.finish(billing);});operations.success('telegramDelivery');if(/^(New|Recovered) Jumia order/.test(row.body.text))console.log('Telegram order alert accepted');}
+        try {
+          let body={...row.body},method=Number.isInteger(body.message_id)?'editMessageText':'sendMessage',result;
+          const prior=store.get('telegramMenu:'+row.tenant),replacements=prior?.at>Date.now()-86400000?{...prior.replacements}:{};
+          const originalId=body.message_id;
+          for(let n=0;n<20&&replacements[body.message_id];n++)body.message_id=replacements[body.message_id];
+          try {result=await telegram(method,body);}
+          catch(error) {
+            if(method!=='editMessageText'||!error.editUnavailable)throw error;
+            const missingId=body.message_id;
+            delete body.message_id;method='sendMessage';
+            store.db.prepare('UPDATE telegram_replies SET body=? WHERE id=?').run(store.seal(JSON.stringify(body)),row.id);
+            result=await telegram(method,body);
+            if(Number.isInteger(result?.message_id)){replacements[originalId]=result.message_id;replacements[missingId]=result.message_id;}
+          }
+          const messageId=method==='editMessageText'?body.message_id:result?.message_id;
+          store.transaction(()=>{
+            if(body.reply_markup&&Number.isInteger(messageId))store.set('telegramMenu:'+row.tenant,{messageId,replyId:row.id,at:Date.now(),replacements:Object.fromEntries(Object.entries(replacements).slice(-20))});
+            store.replyDone(row.id);sellerTools.billing.finish(billing);
+          });
+          operations.success('telegramDelivery');if(/^(New|Recovered) Jumia order/.test(row.body.text))console.log('Telegram order alert accepted');
+        }
         catch(error){store.replyFailed(row.id,error.status);sellerTools.billing.releaseIfTerminal('telegram:'+row.id);operations.fail('telegramDelivery',error);}
       })));
     }
   } finally {deliveringReplies=false;}
 }
 async function telegramReply(chat, text, buttons) {
-  const characters = Array.from(text);
   const root = buttons === startMenu || text.startsWith('🏪 Seller Dashboard') || text.startsWith('🏪 Welcome to your seller dashboard');
   let keyboard = buttons || [];
   if (!root && !keyboard.flat().some(button => ['home:menu','tools:home'].includes(button.callback_data))) keyboard = [...keyboard, homeButton];
   keyboard = navigation.keyboard(chat, keyboard, navigationContext.getStore());
-  for (let i = 0; i < characters.length; i += 1800) {
-    store.replyQueued({ chat_id: chat, text: characters.slice(i, i + 1800).join(''), ...(i + 1800 >= characters.length ? { reply_markup: { inline_keyboard: keyboard } } : {}) });
-  }
+  const context=navigationContext.getStore(),panel=telegramPanels.prepare(String(chat),text,keyboard);
+  const target=context?.user===String(chat)?context.messageId:undefined;
+  const id=store.replyQueued({chat_id:chat,text:panel.text,reply_markup:{inline_keyboard:panel.keyboard},...(Number.isInteger(target)?{message_id:target}:{})});
   await deliverTelegramReplies();
+  const latest=store.get('telegramMenu:'+String(chat));
+  if(context?.user===String(chat)&&latest?.replyId===id)context.messageId=latest.messageId;
 }
 
 
@@ -1217,7 +1249,9 @@ async function processTelegramUpdate(incoming) {
     action = navigation.follow(user,action);
     incoming = {...incoming,callback_query:{...callback,data:action}};
   }
-  return navigationContext.run(navigation.enter(user,action),()=>processTelegramUpdateBody(incoming));
+  const context=navigation.enter(user,action);
+  if(callback&&typeof message.text==='string'&&Number.isInteger(message.message_id))context.messageId=message.message_id;
+  return navigationContext.run(context,()=>processTelegramUpdateBody(incoming));
 }
 async function processTelegramUpdateBody(incoming) {
   const updates=[incoming];
@@ -1233,6 +1267,13 @@ async function processTelegramUpdateBody(incoming) {
         }
         operations.success('telegram');
         const owner = user === telegramOwner;
+        if(callback?.data?.startsWith('panel:page:')) {
+          if(!store.acceptMessage('telegram:'+update.update_id))continue;
+          await telegram('answerCallbackQuery',{callback_query_id:callback.id}).catch(()=>{});
+          try {const panel=telegramPanels.page(user,callback.data);await telegramReply(message.chat.id,panel.text,panel.keyboard);}
+          catch(error){await telegramReply(message.chat.id,error.message,[homeButton]);}
+          continue;
+        }
         const input = callback ? '' : message.text?.trim() || '';
         if (input === '/alert_status') {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;

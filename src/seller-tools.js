@@ -486,7 +486,7 @@ export class SellerTools {
           const challenge = this.store.get('sellerAlert:account:' + user)?.challenge;
           if (['sent', 'existing'].includes(result?.status) && challenge?.expires > Date.now()) {
             this.flows.set(user, { kind: 'verify', expires: challenge.expires });
-            await this.reply(chat, 'Verification options', [row('Resend code', 'resendVerify'), row('Change number', 'whatsapp'), home]);
+            await this.reply(chat, 'Enter the six-digit verification code sent to your WhatsApp number. You can resend it or change the number below.', [row('Resend code', 'resendVerify'), row('Change number', 'whatsapp'), home]);
           } else if (result?.status === 'verified') this.flows.delete(user);
         }
         if (flow.kind === 'verify') {

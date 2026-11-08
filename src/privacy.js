@@ -52,6 +52,7 @@ export function eraseSeller(store, user) {
           `subscription:${user}`,
           `billingAccount:${user}`,
           `billingLow:${user}`,
+          `telegramMenu:${user}`,
           `sellerSchedule:${user}`,
           `sellerAlert:account:${user}`,
         ].includes(k) ||
