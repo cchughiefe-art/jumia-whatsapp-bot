@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Store } from '../src/store.js';
-import { Jumia } from '../src/jumia.js';
+import { Jumia, apiDate } from '../src/jumia.js';
 import { Monitor } from '../src/monitor.js';
 import { Commands } from '../src/commands.js';
 import { isOwnerMessage, messageText } from '../src/whatsapp.js';
@@ -19,6 +19,37 @@ function fixture(t) {
 }
 const config = { country: 'NG', businessClient: 'jumia-ng', lookbackDays: 7, ownerPhone: '2348012345678' };
 const variation = { id: 'variation-id', sellerSku: 'GLASS', businessClients: [{ code: 'jumia-ng', qc: { status: 'APPROVED' }, status: 'INACTIVE' }] };
+
+test('NG order polling includes a new order when the API interprets date filters in Lagos time', async t=>{
+  const {store}=fixture(t),now=Date.parse('2026-11-08T07:18:50Z'),requests=[];
+  const api=new Jumia(config,store,async url=>{
+    const q=new URL(url).searchParams;requests.push(q);
+    const visible=q.get('updatedBefore')>='2026-11-08 07:29:28';
+    return Response.json({orders:visible?[{id:'pending-1386839726',number:'1386839726',status:'PENDING',totalItems:1,createdAt:'2026-11-08T06:29:27Z'}]:[]});
+  });
+  api.token=async()=> 'fake';api.limited=fn=>fn();
+  const monitor=new Monitor(api,store,config,async()=>{},()=>now);
+  await monitor.scan();
+  assert.match(store.nextNotice()?.text||'',/1386839726/);
+  assert.equal(requests[0].get('updatedBefore'),'2026-11-08 08:18:50');
+  assert.equal(store.get('orderCursor'),now,'cursor remains an absolute UTC instant');
+});
+
+test('order adapter converts both date pairs, handles Lagos midnight and preserves caller inputs',async t=>{
+  const {store}=fixture(t),requests=[];
+  const api=new Jumia(config,store,async url=>{requests.push(new URL(url).searchParams);return Response.json({orders:[]});});
+  api.token=async()=> 'fake';api.limited=fn=>fn();
+  const query={createdAfter:apiDate(Date.parse('2026-11-08T22:30:00Z')),createdBefore:apiDate(Date.parse('2026-11-08T23:30:00Z'))};
+  for await(const _ of api.orders(query)){}
+  assert.equal(requests[0].get('createdAfter'),'2026-11-08 23:30:00');
+  assert.equal(requests[0].get('createdBefore'),'2026-11-09 00:30:00');
+  assert.equal(query.createdBefore,'2026-11-08 23:30:00');
+  for await(const _ of api.orders({status:'PENDING'})){}
+  assert.equal(requests[1].has('createdBefore'),false);
+  assert.equal(requests[1].has('updatedBefore'),false);
+  for await(const _ of api.orders({createdAfter:'2026-11-01',createdBefore:'2026-11-08'})){}
+  assert.equal(requests[2].get('createdAfter'),'2026-11-01');
+});
 
 test('encrypted state, one-use owner confirmations, expiry and exclusive lease', t => {
   const { store, dir } = fixture(t);

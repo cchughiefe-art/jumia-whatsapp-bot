@@ -23,3 +23,8 @@ Orders accept a maximum three-month date range. Polling uses a seven-day initial
 
 Sources are linked in the README. The public docs do not establish a supported order webhook or guarantee update latency. No undocumented webhook, Gmail scraping or browser session cookie is used.
 
+### Nigerian order date filters verified live on 2026-11-08
+
+A read-only comparison against Vendor Center found a pending order created at `2026-11-08T06:29:27Z` absent when the upper filter was `2026-11-08 07:18:50`, despite the server clock being `07:18:50Z`. That exact-time query returned four orders; a full-calendar-day query returned five, including the pending item. The default today/PENDING query also returned the missing item. Vendor Center displayed the creation time as 07:29 Lagos time.
+
+The order adapter now converts internal UTC `apiDate` values to `Africa/Lagos` at the transport boundary for NG. Database cursors remain UTC epoch values, and date-only filters keep their calendar-day meaning. Both created and updated filter pairs are converted, including midnight rollover. Other countries retain UTC unless the operator explicitly sets `JUMIA_ORDER_TIMEZONE`; their filter-zone behavior has not been live verified here. Every seller scan also checks the documented default today/PENDING query independently of the cursor. This patch resets the recovery revision so existing deployments reconcile immediately.

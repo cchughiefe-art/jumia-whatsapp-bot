@@ -662,7 +662,7 @@ test('order discovery recovers a two-week outage using the persisted cursor',asy
   const h=harness(t);h.connect(shopA,'Shop A');const cursor=Date.now()-14*86400000;
   h.app.store.set('sellerAlertShops',[shopA]);h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net',cursor});
   let oldWindowChecked=false;
-  h.setHandler(url=>{if(url.pathname==='/shops')return Response.json({shops:[]});if(url.searchParams.has('updatedAfter')){assert.ok(Date.parse(url.searchParams.get('updatedAfter')+'Z')<Date.now()-13*86400000);assert.equal(url.searchParams.has('createdAfter'),false);oldWindowChecked=true;}else assert.ok(url.searchParams.has('createdAfter'));return Response.json({orders:[]});});
+  h.setHandler(url=>{if(url.pathname==='/shops')return Response.json({shops:[]});if(url.searchParams.has('updatedAfter')){assert.ok(Date.parse(url.searchParams.get('updatedAfter').replace(' ','T')+'+01:00')<Date.now()-13*86400000);assert.equal(url.searchParams.has('createdAfter'),false);oldWindowChecked=true;}else assert.ok(url.searchParams.has('createdAfter')||url.searchParams.get('status')==='PENDING');return Response.json({orders:[]});});
   await h.app.scanSellerAlerts();assert.ok(h.app.store.get('sellerAlert:'+shopA).cursor>cursor);assert.ok(oldWindowChecked);
 });
 
@@ -796,7 +796,7 @@ test('pending order discovery works before WhatsApp setup and catches orders old
   assert.ok(queries.some(q=>q.get('status')==='PENDING'));
   assert.ok(queries.some(q=>q.has('updatedAfter')));
   assert.ok(queries.some(q=>q.has('createdAfter')));
-  assert.ok(queries.every(q=>q.has('updatedAfter')!==q.has('createdAfter')));
+  assert.ok(queries.every(q=>!(q.has('updatedAfter')&&q.has('createdAfter'))));
   await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
   assert.equal(h.sent.filter(s=>s.text.includes('MISSED-1')).length,1);
 });
@@ -879,4 +879,21 @@ test('catch-up does not alert historical cancelled or shipped orders and splits 
   assert.ok(parts.length>1);
   assert.ok(parts.every(part=>Array.from(part.body.text).length<=1800));
   assert.match(parts.map(part=>part.body.text).join(''),/BULKY/);
+});
+
+test('current-day pending scan catches a missed order independently of an advanced date cursor',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net',cursor:Date.now()});
+  h.app.store.set('sellerOrderDiscovery:'+shopA,{cursor:Date.now(),reconciledAt:Date.now(),recoveryVersion:3});
+  h.setHandler(url=>{
+    if(url.pathname==='/shops')return Response.json({shops:[]});
+    if(url.pathname==='/orders')return Response.json({orders:url.searchParams.get('status')==='PENDING'&&!url.searchParams.has('updatedAfter')&&!url.searchParams.has('createdAfter')?[{id:orderId,number:'1386839726',shopIds:[shopA]}]:[]});
+    return Response.json({orderId,items:[item(shopA,{product:{name:'iPhone 14 Pro Max Back Glass',variation:'Purple',sellerSku:'IPHONE14PROMAX-BACK-GLASS-PURPLE'}})]});
+  });
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(h.sent.filter(s=>s.text.includes('1386839726')).length,1);
+  assert.match(textReplies(h),/1386839726.*PENDING.*Purple/s);
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(h.sent.filter(s=>s.text.includes('1386839726')).length,1);
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage'&&r.body.text.includes('1386839726')).length,1);
 });

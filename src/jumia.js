@@ -232,9 +232,24 @@ export class Jumia {
     } while (token);
   }
   orders(query = {}) {
+    // Internal callers use apiDate (UTC) and cursors remain absolute instants.
+    // Nigeria's GOP date filters are interpreted in Lagos time, despite response
+    // timestamps carrying Z. Convert only at this single transport boundary.
+    // Date-only filters already describe API calendar days and stay unchanged.
+    const dates = { ...query };
+    const timeZone = this.c.orderTimeZone || ((query.country || this.c.country) === 'NG' ? 'Africa/Lagos' : 'UTC');
+    for (const key of ['createdAfter', 'createdBefore', 'updatedAfter', 'updatedBefore']) {
+      if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(dates[key] || '')) continue;
+      const instant = new Date(dates[key].replace(' ', 'T') + 'Z');
+      const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+        timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+      }).formatToParts(instant).map(part => [part.type, part.value]));
+      dates[key] = `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
+    }
     return this.pages(
       "/orders",
-      { country: this.c.country, shopId: this.c.shopId, ...query },
+      { country: this.c.country, shopId: this.c.shopId, ...dates },
       "orders",
     );
   }

@@ -29,6 +29,7 @@ const c = {
   clientId: process.env.JUMIA_CLIENT_ID, clientSecret: process.env.JUMIA_CLIENT_SECRET,
   refreshToken: process.env.JUMIA_REFRESH_TOKEN, country: process.env.JUMIA_COUNTRY || 'NG',
   businessClient: process.env.JUMIA_BUSINESS_CLIENT || 'jumia-ng', shopId: process.env.JUMIA_SHOP_ID || '',
+  orderTimeZone: process.env.JUMIA_ORDER_TIMEZONE,
   pollSeconds: number('POLL_SECONDS', 30, 15, 3600), lookbackDays: number('ORDER_LOOKBACK_DAYS', 7, 1, 89),
   allowPrice: process.env.ALLOW_PRICE_WRITES === 'true', allowActivation: process.env.ALLOW_ACTIVATION === 'true'
 };
@@ -642,7 +643,7 @@ function sellerShopApi(shop, actor=shop.owner) {
       store.set(shop.credentialKey, { ...current, oauth: value });
     }
   };
-  const client = new Jumia({ clientId: connection.clientId, country: c.country, shopId: shop.id, signal: c.signal, beforeRequest }, scopedStore);
+  const client = new Jumia({ clientId: connection.clientId, country: c.country, orderTimeZone: c.orderTimeZone, shopId: shop.id, signal: c.signal, beforeRequest }, scopedStore);
   let limiter = sellerRequestQueues.get(shop.credentialKey);
   if (!limiter) {
     limiter = { queue: Promise.resolve(), lastRequest: 0 };
@@ -795,8 +796,10 @@ async function scanSellerAlerts() {
         store.set(key, { ...setting, gapWarned: true });
       }
       const start = Math.max((discovery.cursor || end - 89 * 86400000) - 120000, end - 89 * 86400000);
-      const reconcile = discovery.recoveryVersion !== 2 || !discovery.reconciledAt || end - discovery.reconciledAt >= 300000;
-      const queries = [{ size: 25, sort: 'ASC', updatedAfter: apiDate(start), updatedBefore: apiDate(end) }];
+      const reconcile = discovery.recoveryVersion !== 3 || !discovery.reconciledAt || end - discovery.reconciledAt >= 300000;
+      // The API's default today query is independent of incremental date cursors.
+      const queries = [{ size: 25, sort: 'DESC', status: 'PENDING' },
+        { size: 25, sort: 'ASC', updatedAfter: apiDate(start), updatedBefore: apiDate(end) }];
       if (reconcile) {
         // A recently created order can be indexed after the updated cursor advances.
         // Keep createdAt and updatedAt filters in separate requests, as in the dashboard.
@@ -863,7 +866,7 @@ async function scanSellerAlerts() {
       }
       const latest = store.get(key);
       if (!failed) {
-        store.set(discoveryKey, { cursor: end, startedAt: discovery.startedAt || end, reconciledAt: reconcile ? end : discovery.reconciledAt, recoveryVersion: 2 });
+        store.set(discoveryKey, { cursor: end, startedAt: discovery.startedAt || end, reconciledAt: reconcile ? end : discovery.reconciledAt, recoveryVersion: 3 });
         if (latest?.jid === jid) store.set(key, { ...latest, cursor: end, enabledAt: setting.enabledAt || setting.cursor || end });
       }
     } catch (error) { scanFailed = true; diagnostic.failures++; diagnostic.code = failureCode(error); operations.fail('sellerOrderScan', error); console.error('Connected seller order alert scan deferred', failureCode(error)); }
