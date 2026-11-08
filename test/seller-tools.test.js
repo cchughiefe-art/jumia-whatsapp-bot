@@ -32,7 +32,8 @@ function fixture(t) {
     wa: { online: true, send: async (text, jid) => whatsapps.push({ text, jid }) },
     begin: person => replies.push({ begin: person }), alerts: async (person, chat, op, input) => {
       replies.push({ person, op, input });
-      if (op === 'alertSet') store.set('sellerAlert:account:' + person, { challenge: { expires: Date.now() + 300000 } });
+      if (op === 'alertSet') store.set('sellerAlert:account:' + person, { challenge: { jid: input + '@s.whatsapp.net', attempts: 0, expires: Date.now() + 300000 } });
+      return { status: op === 'alertSet' ? 'sent' : 'verified' };
     }, dashboard: async (...args) => replies.push({ dashboard: args })
   });
   function connect(person, id = shopId, name = 'Shop A') {
@@ -281,4 +282,27 @@ test('revoking staff invalidates cached labels and prevents another document dow
   await f.tools.removeStaff(user,user,{shopId,id:other});
   await assert.rejects(f.tools.labelAction(other,other,'labelCenter',id),/expired/);
   assert.ok(!f.network.some(n=>n.method==='sendDocument'));
+});
+
+test('WhatsApp cooldown cannot select a stale code for a different number', async t => {
+  const f=fixture(t);
+  f.store.set('sellerAlert:account:'+user,{challenge:{jid:'2348111111111@s.whatsapp.net',attempts:0,expires:Date.now()+300000}});
+  f.tools.alerts=async()=>({status:'cooldown'});
+  await f.tools.handle(user,user,'','tools:whatsapp');
+  await f.tools.handle(user,user,'2348222222222');
+  assert.equal(f.tools.flows.get(user).kind,'whatsapp');
+  assert.ok(!f.replies.some(r=>r.text==='Verification options'));
+});
+
+test('WhatsApp wrong codes retain entry flow and missing codes request a number', async t => {
+  const f=fixture(t);
+  await f.tools.handle(user,user,'','tools:verify');
+  assert.equal(f.tools.flows.get(user).kind,'whatsapp');
+  await f.tools.handle(user,user,'2348111111111');
+  f.tools.alerts=async()=>({status:'incorrect'});
+  await f.tools.handle(user,user,'000000');
+  assert.equal(f.tools.flows.get(user).kind,'verify');
+  f.tools.alerts=async()=>({status:'verified'});
+  await f.tools.handle(user,user,'123456');
+  assert.equal(f.tools.flows.has(user),false);
 });

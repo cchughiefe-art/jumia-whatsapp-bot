@@ -717,3 +717,25 @@ test('pending order queues offer bulk selection to owners but not viewers',async
  await h.app.sellerDashboard(other,other,'seller:orders:'+shopA+':PENDING');
  assert.ok(!h.replies.at(-1).body.reply_markup.inline_keyboard.flat().some(b=>b.callback_data.startsWith('bulk:')));
 });
+
+test('WhatsApp requests distinguish old challenges, cooldowns and explicit resends', async t => {
+  const h = harness(t); h.connect(shopA, 'Shop A');
+  assert.equal((await h.app.configureAccountAlerts(user,user,'alertSet','2348111111111')).status,'sent');
+  assert.equal((await h.app.configureAccountAlerts(user,user,'alertSet','2348111111111')).status,'existing');
+  assert.equal((await h.app.configureAccountAlerts(user,user,'alertSet','2348222222222')).status,'cooldown');
+  assert.equal(h.sent.length,1);
+  assert.equal((await h.app.configureAccountAlerts(user,user,'alertResend','2348111111111')).status,'existing');
+  h.app.store.set('sellerAlertCodeLimits',{});
+  assert.equal((await h.app.configureAccountAlerts(user,user,'alertResend','2348111111111')).status,'sent');
+  assert.equal(h.sent.length,2);
+});
+
+test('failed WhatsApp sends do not create a challenge or replace the verified number', async t => {
+  const h = harness(t); h.connect(shopA,'Shop A');
+  const key='sellerAlert:account:'+user;
+  h.app.store.set(key,{jid:'2348111111111@s.whatsapp.net',cursor:1});
+  h.app.wa.send=async()=>{throw Error('offline');};
+  assert.equal((await h.app.configureAccountAlerts(user,user,'alertSet','2348222222222')).status,'send-failed');
+  assert.equal(h.app.store.get(key).challenge,undefined);
+  assert.equal(h.app.store.get(key).jid,'2348111111111@s.whatsapp.net');
+});

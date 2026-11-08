@@ -444,15 +444,17 @@ export class SellerTools {
         if (flow.kind === 'catalogInput') await this.catalog.input(user, chat, input);
         if (flow.kind === 'search') await this.search(user, chat, flow, input);
         if (flow.kind === 'whatsapp') {
-          this.flows.delete(user);
-          await this.alerts(user, chat, 'alertSet', input.replace(/[ +()-]/g, ''));
+          const result = await this.alerts(user, chat, 'alertSet', input.replace(/[ +()-]/g, ''));
           const challenge = this.store.get('sellerAlert:account:' + user)?.challenge;
-          if (challenge?.expires > Date.now()) {
+          if (['sent', 'existing'].includes(result?.status) && challenge?.expires > Date.now()) {
             this.flows.set(user, { kind: 'verify', expires: challenge.expires });
-            await this.reply(chat, 'Send the six-digit code you received on WhatsApp.', [home]);
-          }
+            await this.reply(chat, 'Verification options', [row('Resend code', 'resendVerify'), row('Change number', 'whatsapp'), home]);
+          } else if (result?.status === 'verified') this.flows.delete(user);
         }
-        if (flow.kind === 'verify') { this.flows.delete(user); await this.alerts(user, chat, 'alertVerify', input); }
+        if (flow.kind === 'verify') {
+          const result = await this.alerts(user, chat, 'alertVerify', input);
+          if (result?.status !== 'incorrect') this.flows.delete(user);
+        }
         if (flow.kind === 'support') { this.flows.delete(user); await this.ticket(user, chat, input); }
         if (flow.kind === 'quantity') {
           this.flows.delete(user);
@@ -492,9 +494,19 @@ export class SellerTools {
       else if (operation === 'whatsapp') {
         this.flows.set(user, { kind: 'whatsapp', expires: Date.now() + 300000 });
         await this.reply(chat, 'Send your WhatsApp number, including country code. One verified number receives alerts for all your shops.', [row('Enter verification code', 'verify'), row('Turn WhatsApp alerts off', 'alertsOff'), home]);
-      } else if (operation === 'verify') {
-        this.flows.set(user, { kind: 'verify', expires: Date.now() + 300000 });
-        await this.reply(chat, 'Send the six-digit WhatsApp code.', [home]);
+      } else if (operation === 'verify' || operation === 'resendVerify') {
+        let challenge = this.store.get('sellerAlert:account:' + user)?.challenge;
+        if (operation === 'resendVerify' && challenge?.jid) {
+          await this.alerts(user, chat, 'alertResend', challenge.jid.split('@')[0]);
+          challenge = this.store.get('sellerAlert:account:' + user)?.challenge;
+        }
+        if (challenge?.expires > Date.now() && challenge.attempts < 5) {
+          this.flows.set(user, { kind: 'verify', expires: challenge.expires });
+          await this.reply(chat, 'Enter the six-digit code for WhatsApp ending ' + challenge.jid.split('@')[0].slice(-4) + '.', [row('Resend code', 'resendVerify'), row('Change number', 'whatsapp'), home]);
+        } else {
+          this.flows.set(user, { kind: 'whatsapp', expires: Date.now() + 300000 });
+          await this.reply(chat, 'There is no active verification code. Send your WhatsApp number including country code to request one.', [home]);
+        }
       } else if (operation === 'alertsOff') await this.alerts(user, chat, 'alertSet', 'off');
       else if (operation === 'health') await this.health(user, chat);
       else if (operation === 'summary') await this.reply(chat, await this.summary(user), [home]);
