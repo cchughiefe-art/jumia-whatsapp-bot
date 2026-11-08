@@ -174,8 +174,8 @@ test('a destination changed while building a summary does not receive the old pe
 });
 
 test('expired label cache and foreign-user label references are rejected', async t => {
-  const f = fixture(t); const label = await sampleLabel();
-  await f.tools.offerLabel(user, { label, trackingNumber: 'TRACK' });
+  const f = fixture(t); f.connect(user); const label = await sampleLabel();
+  await f.tools.offerLabel(user, { label, trackingNumber: 'TRACK' }, shopId);
   const id = f.store.get('labelSheet:' + user)[0].id;
   await assert.rejects(f.tools.labelAction(other, other, 'labelCenter', id), /expired/);
   await f.tools.labelAction(user, user, 'labelAdd', id);
@@ -270,4 +270,15 @@ test('Orders menu exposes shipped delivered and exception queues for every shop'
     await f.tools.openShop(user,user,kind,shop);
     assert.equal(f.replies.at(-1).dashboard[2],'seller:orders:'+shopId+':'+status);
   }
+});
+
+test('revoking staff invalidates cached labels and prevents another document download',async t=>{
+  const f=fixture(t);f.connect(user);
+  f.store.set('sellerShop:'+shopId,{...f.store.get('sellerShop:'+shopId),staff:{[other]:'packing'}});
+  f.store.set('sellerMembership:'+other,['sellerShop:'+shopId]);
+  await f.tools.offerLabel(other,{label:await sampleLabel(),trackingNumber:'TRACK'},shopId);
+  const id=f.store.get('labelSheet:'+other)[0].id;
+  await f.tools.removeStaff(user,user,{shopId,id:other});
+  await assert.rejects(f.tools.labelAction(other,other,'labelCenter',id),/expired/);
+  assert.ok(!f.network.some(n=>n.method==='sendDocument'));
 });

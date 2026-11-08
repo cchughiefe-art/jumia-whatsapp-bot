@@ -37,10 +37,12 @@ Automated tests use simulated Jumia, Telegram and WhatsApp responses plus the re
 
 ## Shipped orders and tracking
 
-Orders now includes Pending, Ready to ship, Shipped, Delivered, Delivery failed, Returned and All recent orders. Shipping queues use Jumia's updated-date pair for the last 89 days; pending/ready/recent retain the seven-day creation window. Lists paginate ten orders at a time using expiring, user-bound buttons and revalidate membership on every click. Mixed-status orders are checked against shop-scoped items when necessary.
+Orders now includes Pending, Ready to ship, Shipped, Delivered, Delivery failed, Returned and All recent orders. Shipping queues use Jumia's updated-date pair for the last 89 days; pending/ready also use the 89-day updated window; All recent orders retains the seven-day creation window. Lists paginate ten orders at a time using expiring, user-bound buttons and revalidate membership on every click. Mixed-status orders are checked against shop-scoped items when necessary.
 
 Open an order to see its items/images, current status and tracking numbers returned by Jumia. Refresh shipment fetches the current items again. History is a maximum of 20 snapshots **observed by this bot**, not a reconstructed courier scan history. The display shows the latest six observations. No courier location or estimated arrival is invented.
 
 Shop owners can choose Follow on WhatsApp after linking a verified WhatsApp destination. Follow up to 100 shipments for 89 days. The background task checks up to ten watched orders per polling cycle, rotating fairly across watches; this is polling, not a real-time webhook. Changed item status or tracking number queues a durable shop-labelled WhatsApp notice. Unchanged snapshots do not generate another notice. Stops, disconnects, ownership changes and destination changes are rechecked before queued delivery. Tracking may continue after delivery to observe a later return; use Stop shipment updates when finished. Staff may view and refresh according to current shop access but cannot subscribe the owner's WhatsApp.
 
 Jumia contract references: https://vendorcenter.jumia.com/api-docs/ and https://file.jumia-global.com.cn/jumia/rich_text/d96d2019-7df2-4b86-b340-8327198efa06.pdf (Get All Orders status filters, updated-date window, and Get Order Items trackingNumber). These views make read-only Jumia calls; no shipped or delivered status is written by the bot.
+
+Version 2 adds Settings → Operations needing review and Privacy and delete account. See [runtime/recovery and data-retention rules](REBUILD-V2.md).

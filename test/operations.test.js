@@ -140,3 +140,75 @@ test('real operational HTTP endpoints enforce auth and separate liveness from re
     assert.equal((await fetch(base+'/unknown')).status,404);
   } finally {await new Promise(resolve=>server.close(resolve));}
 });
+
+test('durable inbox encrypts payloads and commits the polling cursor with deduplication',t=>{
+  const {store}=fixture(t);const update={update_id:5,message:{text:'private seller text'}};
+  assert.equal(store.receiveUpdate(update,'200'),true);assert.equal(store.get('telegramOffset'),6);
+  assert.equal(store.receiveUpdate(update,'200'),false);
+  const row=store.db.prepare('SELECT * FROM telegram_jobs').get();assert.equal(row.state,'pending');assert.doesNotMatch(row.body,/private seller/);
+});
+test('reply queues preserve chat ordering without blocking another chat',t=>{
+  const {store}=fixture(t);const first=store.replyQueued({chat_id:'a',text:'first'});
+  store.replyQueued({chat_id:'a',text:'second'});store.replyQueued({chat_id:'b',text:'other'});
+  store.replyFailed(first);
+  assert.deepEqual(store.pendingReplies().map(row=>row.body.text),['other']);
+  store.replyDone(first);assert.deepEqual(store.pendingReplies().map(row=>row.body.text),['second','other']);
+});
+test('retention preserves audit-chain verification across a retained checkpoint',t=>{
+  const {store}=fixture(t),now=Date.now();
+  store.audit({at:now-200*86400000,action:'old'});store.audit({at:now,action:'current'});
+  store.prune(now);assert.equal(store.db.prepare('SELECT COUNT(*) n FROM audit_events').get().n,1);
+  assert.equal(store.verifyAudit(),true);store.audit({at:now,action:'later'});assert.equal(store.verifyAudit(),true);
+});
+test('account erasure removes live credentials and labels while preserving other sellers',async t=>{
+  const {store}=fixture(t),{eraseSeller}=await import('../src/privacy.js');
+  store.set('sellerShop:shop-a',{id:'shop-a',owner:'200',credentialKey:'sellerCredential:200:hash',staff:{'300':'packing'}});
+  store.set('sellerShop:shop-b',{id:'shop-b',owner:'300',credentialKey:'sellerCredential:300:hash',staff:{'200':'viewer'}});
+  store.set('sellerCredential:200:hash',{oauth:{refresh_token:'private'}});store.set('sellerCredential:300:hash',{oauth:{refresh_token:'other'}});
+  store.set('sellerMembership:300',['sellerShop:shop-a','sellerShop:shop-b']);store.set('labelSheet:300',[{shopId:'shop-a',pdf:'private'}]);
+  store.set('productDraft:200',{name:'private draft'});store.replyQueued({chat_id:'200',text:'private reply'});
+  assert.equal(eraseSeller(store,'200'),1);
+  assert.equal(store.get('sellerShop:shop-a'),undefined);assert.equal(store.get('sellerCredential:200:hash'),undefined);
+  assert.equal(store.get('sellerShop:shop-b').staff['200'],undefined);assert.ok(store.get('sellerCredential:300:hash'));
+  assert.deepEqual(store.get('sellerMembership:300'),['sellerShop:shop-b']);assert.deepEqual(store.get('labelSheet:300'),[]);
+  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM telegram_replies').get().n,0);assert.equal(store.verifyAudit(),true);
+});
+
+test('off-host snapshots are encrypted and can be restored while corrupted envelopes fail closed',async t=>{
+  const {dir,key,store}=fixture(t),{sealSnapshot,unsealSnapshot,uploadSnapshot}=await import('../src/backup-transport.js');
+  const {writeFile,readFile}=await import('node:fs/promises');store.set('secret',{token:'private'});
+  const path=await verifiedBackup(store,join(dir,'backups')),encrypted=path+'.sealed',plain=join(dir,'restored.db');
+  await sealSnapshot(path,encrypted,Buffer.from(key,'base64'));await unsealSnapshot(encrypted,plain,Buffer.from(key,'base64'));
+  assert.deepEqual(await readFile(path),await readFile(plain));
+  const bytes=await readFile(encrypted);bytes[20]^=1;await writeFile(encrypted,bytes);
+  await assert.rejects(unsealSnapshot(encrypted,join(dir,'corrupt.db'),Buffer.from(key,'base64')));
+  let uploaded;
+  await uploadSnapshot(path,Buffer.from(key,'base64'),'https://backup.example/object',async(url,options)=>{const chunks=[];for await(const chunk of options.body)chunks.push(chunk);uploaded=Buffer.concat(chunks);return new Response(null,{status:200});});
+  assert.equal(uploaded.subarray(0,5).toString(),'JVBK1');assert.doesNotMatch(uploaded.toString(),/SQLite format|private/);
+});
+
+test('unconfirmed writes retain encrypted reconciliation context without repeating the request',async t=>{
+  const {store}=fixture(t),{Jumia}=await import('../src/jumia.js');let count=0;
+  const client=new Jumia({shopId:'shop'},store,async()=>{count++;throw new TypeError('lost response');});
+  client.token=async()=> 'token';client.limited=fn=>fn();
+  await assert.rejects(client.request('/feeds/products/stock',{method:'POST',body:{products:[{sellerSku:'SKU',stock:7}]}}));
+  const row=store.db.prepare('SELECT * FROM write_operations').get();assert.equal(row.state,'uncertain');
+  assert.doesNotMatch(row.body,/SKU/);assert.equal(JSON.parse(store.unseal(row.body)).payload.products[0].stock,7);assert.equal(count,1);
+});
+
+test('a corrupt tenant alert is quarantined without stopping another tenant delivery',t=>{
+  const {store}=fixture(t);store.queueNotification('bad','one',{},0);store.queueNotification('good','two',{text:'safe'},0);
+  store.db.prepare("UPDATE notifications SET payload='corrupt' WHERE id='bad'").run();
+  assert.deepEqual(store.dueNotifications(1).map(row=>row.id),['good']);assert.equal(store.notificationStats().dead,1);
+});
+
+test('validated onboarding survives a restart and cancellation removes staged credentials',async t=>{
+  const {store}=fixture(t),{createOnboarding}=await import('../src/onboarding.js');
+  const shop='11111111-1111-1111-1111-111111111111';
+  t.mock.method(globalThis,'fetch',async url=>String(url).endsWith('/token')?Response.json({access_token:'access',refresh_token:'rotated',expires_in:3600}):Response.json({shops:[{id:shop,name:'Shop A'}]}));
+  const first=createOnboarding(store);first.begin('200');const reply=await first.submit('200','client','seed',async()=>true);
+  const code=reply.match(/\/myshops ([a-f0-9]{16})/)[1];
+  assert.doesNotMatch(store.db.prepare("SELECT v FROM kv WHERE k='onboarding:200'").get().v,/rotated/);
+  const restarted=createOnboarding(store);assert.match(restarted.choose('200',code,1),/Connection saved/);
+  assert.equal(store.get('sellerShop:'+shop).owner,'200');restarted.cancel('200');assert.equal(store.get('onboarding:200'),undefined);
+});

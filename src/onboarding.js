@@ -7,12 +7,20 @@ const ttl = 10 * 60 * 1000;
 
 export function createOnboarding(store, existingShop, reservedShops = async () => new Set(existingShop ? [existingShop.toLowerCase()] : []), canConnect = () => undefined) {
   const sessions = new Map();
+  function load(user) {
+    if(sessions.has(user)){const active=sessions.get(user);if(active.expires<=Date.now()){cancel(user);return;}return active;}
+    const saved=store.get('onboarding:'+user);if(!saved||saved.expires<=Date.now())return;
+    const value={...saved,reserved:new Set(saved.reserved||[])};sessions.set(user,value);return value;
+  }
+  function persist(user,session){store.set('onboarding:'+user,{...session,reserved:[...(session.reserved||[])]});}
+  function cancel(user){sessions.delete(user);store.remove('onboarding:'+user);}
   function begin(user) {
+    cancel(user);
     for (const [id, session] of sessions) if (session.expires <= Date.now()) sessions.delete(id);
     if (sessions.size >= 100 && !sessions.has(user)) throw new Error('Onboarding is busy');
     const session = { expires: Date.now() + ttl, used: false };
     sessions.set(user, session);
-    setTimeout(() => { if (sessions.get(user) === session) sessions.delete(user); }, ttl).unref();
+    setTimeout(() => { if (sessions.get(user) === session) cancel(user); }, ttl).unref();
   }
 
   async function submit(user, clientId, refreshToken, deleteMessage) {
@@ -38,12 +46,13 @@ export function createOnboarding(store, existingShop, reservedShops = async () =
     if (!shops.length) return 'Jumia returned no authorized shops. Check Vendor Center permissions.';
     const code = randomBytes(8).toString('hex');
     Object.assign(session, { reserved, clientId, oauth: values.get('oauth'), shops, codeHash: digest(code) });
+    persist(user,session);
     return choose(user, code);
   }
 
   function choose(user, code, index) {
     return store.transaction(() => {
-      const pending = sessions.get(user);
+      const pending = load(user);
       if (!pending?.codeHash || pending.expires <= Date.now() || !/^[a-f0-9]{16}$/.test(code || '') ||
           !timingSafeEqual(Buffer.from(pending.codeHash), Buffer.from(digest(code)))) return 'Connection expired or code invalid.';
       if (index === undefined && pending.shops.length === 1) return 'Connect ' + pending.shops[0].name + '? Confirm with /myshops ' + code + ' 1';
@@ -61,11 +70,11 @@ export function createOnboarding(store, existingShop, reservedShops = async () =
       store.set(shopKey, { ...saved, ...shop, owner: user, credentialKey });
       const memberships = store.get('sellerMembership:' + user) || [];
       store.set('sellerMembership:' + user, [...new Set([...memberships, shopKey])]);
-      pending.credentialSaved = true;
+      pending.credentialSaved = true;persist(user,pending);
       return 'Connection saved for ' + shop.name + '. Send /shops to open it.' +
         (pending.shops.length > 1 ? '\nTo connect another listed shop, use /myshops ' + code + ' NUMBER before setup expires.' : '');
     });
   }
-  return { begin, submit, choose };
+  return { begin, submit, choose, cancel };
 }
 

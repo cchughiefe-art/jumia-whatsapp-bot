@@ -1,3 +1,5 @@
+import { verifiedOrder } from './orders.js';
+import { eraseSeller } from './privacy.js';
 import { ProductManager } from './product-manager.js';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { arrangeLabels } from './label-layouts.js';
@@ -111,10 +113,30 @@ export class SellerTools {
     const shops = await this.shops(user), owns = shops.some(shop => shop.owner === user);
     return this.reply(chat, '⚙️ Settings\n\nManage your connections and preferences.', [
       ...(owns ? [row('📱 WhatsApp alerts', 'whatsapp'), row('🔔 Summaries and reminders', 'schedule'), row('👥 Staff access', 'staff'), row('📍 Preferred drop-off centre', 'dropoff')] : []),
-      row('🩺 Connection status', 'health'),
+      row('🩺 Connection status', 'health'), row('⚠️ Operations needing review', 'review'), row('Privacy and delete account', 'privacy'),
       ...(owns ? [row('🔗 Connect another shop', 'connect'), row('💳 My plan', 'plans'), row('Disconnect a shop', 'disconnect')] : []),
       ...(user === this.owner ? [row('🔐 Platform administration', 'admin')] : []), home
     ]);
+  }
+  async review(user,chat) {
+    const owned=new Set((await this.shops(user)).filter(shop=>shop.owner===user).map(shop=>shop.id));
+    const rows=this.store.db.prepare("SELECT * FROM write_operations WHERE state IN ('attempted','uncertain') ORDER BY created DESC").all()
+      .map(row=>({...row,event:JSON.parse(this.store.unseal(row.body))})).filter(row=>owned.has(row.event.shopId)||(user===this.owner&&!row.event.account)).slice(0,20);
+    return this.reply(chat,'Operations needing review\n'+(rows.length?'These requests were not confirmed locally. Recheck their Jumia state before making another change.':'No uncertain writes recorded.'),[...rows.map(row=>[{text:(row.event.path+' · '+(row.event.payload?.products?.[0]?.sellerSku||row.id.slice(0,8))).slice(0,60),callback_data:'tools:reconcile:'+row.id}]),home]);
+  }
+  async reconcile(user,chat,id) {
+    const row=this.store.db.prepare('SELECT * FROM write_operations WHERE id=?').get(id);
+    if(!row)throw Error('Operation not found.');
+    const event=JSON.parse(this.store.unseal(row.body)),platform=user===this.owner&&!event.account,shop=platform?{id:event.shopId,name:'Platform integration'}:(await this.shops(user)).find(s=>s.id===event.shopId&&s.owner===user);
+    if(!shop)throw Error('This operation is not available to your account.');
+    const api=platform?this.ownerApi:this.getApi(shop),product=event.payload?.products?.[0];
+    if(event.result?.feedId){const result=await api.feedStatus(event.result.feedId);return this.reply(chat,shop.name+'\nJumia feed: '+result.status,[this.choice(user,'resolveOperation',{id},'Mark operation reviewed'),home]);}
+    if(product?.sellerSku) {
+      const current=await api.variation(product.sellerSku);
+      const stock=await this.stock({id:current.variation.id,sku:product.sellerSku},api);
+      return this.reply(chat,shop.name+'\nSKU '+product.sellerSku+'\nCurrent stock: '+(stock??'unavailable')+'\nRequested stock: '+(product.stock??'not a stock change')+'\nCurrent listing status: '+(current.variation.businessClients?.find(b=>b.code===this.config.businessClient)?.status||'not supplied')+'\nThis readback does not prove which request caused the current state. No write has been repeated.',[this.choice(user,'resolveOperation',{id},'Mark operation reviewed'),home]);
+    }
+    return this.reply(chat,shop.name+'\nUnconfirmed '+event.path+'\nRefresh the affected order to inspect packing/tracking before resubmitting. No write has been repeated.',[this.choice(user,'resolveOperation',{id},'Mark operation reviewed'),home]);
   }
   async orderMenu(user, chat) {
     return this.reply(chat, '📦 Orders\n\nChoose a queue. If you have multiple shops, choose the shop next.', [
@@ -221,12 +243,13 @@ export class SellerTools {
     return this.reply(chat, shop.name + '\nUpdate ' + (Number(result.failed) ? 'failed or partly failed' : result.status || 'pending') +
       (current === undefined ? '' : '\nCurrent stock ' + current + ' · requested ' + update.target), [row('Refresh update', 'feed:' + id), home]);
   }
-  async offerLabel(chat, label) {
+  async offerLabel(chat, label, shopId) {
     const user = String(chat), now = Date.now();
     const labels = (this.store.get('labelSheet:' + user) || []).filter(entry => entry.expires > now && entry.number !== label.trackingNumber);
     const total = labels.reduce((n, entry) => n + entry.pdf.length, 0) + label.label.length;
     if (label.label.length > 24_000_000 || total > 32_000_000) return this.reply(chat, 'The original label was sent. Clear the label sheet before adding more.', [row('Label sheet', 'labels'), home]);
-    const id = token(); labels.push({ id, pdf: label.label, number: label.trackingNumber, expires: now + 1800000, selected: false });
+    if (!shopId) throw new Error('A shop reference is required for saved labels.');
+    const id = token(); labels.push({ id, shopId, pdf: label.label, number: label.trackingNumber, expires: now + 1800000, selected: false });
     this.store.set('labelSheet:' + user, labels.slice(-10));
     return this.reply(chat, 'Print options for ' + label.trackingNumber, [row('Centred on A4', 'labelCenter:' + id), row('Add to A4 label sheet', 'labelAdd:' + id), home]);
   }
@@ -236,7 +259,8 @@ export class SellerTools {
     return this.telegram('sendDocument', body);
   }
   async labelAction(user, chat, action, id) {
-    const labels = (this.store.get('labelSheet:' + user) || []).filter(entry => entry.expires > Date.now());
+    const allowed = new Set((await this.shops(user)).map(shop=>shop.id));
+    const labels = (this.store.get('labelSheet:' + user) || []).filter(entry => entry.expires > Date.now() && allowed.has(entry.shopId));
     this.store.set('labelSheet:' + user, labels);
     if (action === 'labelClear') { this.store.remove('labelSheet:' + user); return this.reply(chat, 'Label sheet cleared.', [home]); }
     if (action === 'labelBuild') {
@@ -287,6 +311,7 @@ export class SellerTools {
       this.store.set('sellerShop:' + shop.id, { ...shop, staff });
       this.store.set('sellerMembership:' + value.id, (this.store.get('sellerMembership:' + value.id) || []).filter(key => key !== 'sellerShop:' + shop.id));
     });
+    this.store.set('labelSheet:' + value.id, (this.store.get('labelSheet:' + value.id) || []).filter(label=>label.shopId!==shop.id));
     this.record(user, shop.id, 'Staff removed', value.id);
     return this.reply(chat, 'Staff access removed from ' + shop.name, [home]);
   }
@@ -297,6 +322,7 @@ export class SellerTools {
       for (const person of [user, ...Object.keys(shop.staff || {})]) {
         this.store.set('sellerMembership:' + person, (this.store.get('sellerMembership:' + person) || []).filter(key => key !== 'sellerShop:' + id));
       }
+      for (const person of [user,...Object.keys(shop.staff || {})]) this.store.set('labelSheet:' + person,(this.store.get('labelSheet:' + person)||[]).filter(label=>label.shopId!==id));
       this.store.remove('sellerShop:' + id); this.store.remove('sellerAlert:' + id);
       this.store.set('sellerAlertShops', (this.store.get('sellerAlertShops') || []).filter(value => value !== id));
       const otherShops = this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%'").all().map(row => this.store.get(row.k));
@@ -306,7 +332,7 @@ export class SellerTools {
       }
     });
     for (const [key, link] of this.links) if (link.value?.shopId === id || link.value === id) this.links.delete(key);
-    this.record(user, id, 'Shop disconnected', shop.name);
+    this.cancel?.(user);this.record(user, id, 'Shop disconnected', shop.name);
     return this.reply(chat, shop.name + ' disconnected.', [home]);
   }
   async health(user, chat) {
@@ -326,13 +352,14 @@ export class SellerTools {
     const shops = (await this.shops(user)).filter(shop => shop.owner === user); const lines = [];
     for (const shop of shops) {
       let pending = 0, ready = 0, recent = 0;
-      for await (const page of this.getApi(shop).orders({ shopId: shop.id, country: this.config.country,
+      const api=this.getApi(shop);
+      for await (const page of api.orders({ shopId: shop.id, country: this.config.country,
         createdAfter: apiDate(Date.now() - 89 * 86400000), createdBefore: apiDate(Date.now()), sort: 'DESC', size: 50 })) {
         for (const order of page) {
-          if (order.shopId?.toLowerCase() !== shop.id) continue;
+          const verified=await verifiedOrder(api,order,shop.id);if(!verified)continue;
           if (Date.parse(order.createdAt) >= since) recent++;
-          if (order.status === 'PENDING') pending++;
-          if (order.status === 'READY_TO_SHIP') ready++;
+          if (verified.itemStatuses.includes('PENDING')) pending++;
+          if (verified.itemStatuses.includes('READY_TO_SHIP')) ready++;
         }
       }
       const failed = this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'toolFeed:%' OR k LIKE 'sellerFeed:%'").all()
@@ -408,7 +435,7 @@ export class SellerTools {
     if (action && callbackId) await this.telegram('answerCallbackQuery', { callback_query_id: callbackId }).catch(() => {});
     try {
       if (join) { await this.join(user, chat, join[1]); return true; }
-      if (newStart || dashboardNav) { await this.menu(user, chat); return true; }
+      if (newStart || dashboardNav) { if(input==='/cancel')this.cancel?.(user);await this.menu(user, chat); return true; }
       if (command) { await this.command(user, chat, command[1], command[2] || ''); return true; }
       if (input === '/tools') { await this.menu(user, chat); return true; }
       if (!toolAction && !action && flow) {
@@ -443,6 +470,18 @@ export class SellerTools {
       const [, operation, key] = action.split(':');
       if (operation === 'home') await this.menu(user, chat);
       else if (operation === 'settings') await this.settings(user, chat);
+      else if (operation === 'privacy') {
+        await this.reply(chat,'Privacy and live-data deletion\nDisconnect removes a shop connection. Delete account also removes your live bot drafts, cached labels, alerts and memberships. It does not delete Jumia listings or orders. Security audit records are retained for 180 days; backup snapshots expire separately after 14 automatic snapshots. Previously sent Telegram/WhatsApp messages cannot be recalled by this deletion.',[...(user!==this.owner?[this.choice(user,'eraseAccount',{},'Delete my live bot account')]:[]),home]);
+      } else if (operation === 'eraseAccount') {
+        const link=this.links.get(key);if(user===this.owner||!link||link.user!==user||link.kind!=='eraseAccount'||link.expires<=Date.now())throw Error('Deletion link expired.');
+        const code=this.store.stage(user,{kind:'eraseAccount'});
+        await this.reply(chat,'Confirm deletion of your live bot account and all connected shop access. Jumia products and orders remain on Jumia.',[row('Confirm account deletion','eraseConfirm:'+code),home]);
+      } else if (operation === 'eraseConfirm') {
+        if(user===this.owner||this.store.consume(user,key).kind!=='eraseAccount')throw Error('Invalid deletion confirmation.');
+        eraseSeller(this.store,user);this.cancel?.(user);this.flows.delete(user);for(const [id,link]of this.links)if(link.user===user)this.links.delete(id);
+        await this.reply(chat,'Your live bot account was deleted. Audit and backup retention still applies. Send /start if you want to connect again.',[home]);
+      } else if (operation === 'review') await this.review(user,chat);
+      else if (operation === 'reconcile') await this.reconcile(user,chat,key);
       else if (operation === 'orderMenu') await this.orderMenu(user, chat);
       else if (operation === 'help') await this.reply(chat, '💬 Help\n\nOrders: open an order to pack it or get its shipping label.\nProducts: browse listings, change stock or add a product. Only shop owners can change listings.\nSettings: link WhatsApp, manage staff and set reminders.\n\nTap Dashboard or send /start whenever you want to start again. Product drafts can be resumed from Products.', [row('Contact support', 'support'), row('My support requests', 'tickets'), home]);
       else if (operation === 'connect') {
@@ -482,6 +521,12 @@ export class SellerTools {
           const shop = (await this.shops(user)).find(shop => shop.id === value && (!['staff', 'disconnect', 'dropoff'].includes(operation) || shop.owner === user));
           if (!shop) throw new Error('This shop is not available to your account.');
           await this.openShop(user, chat, operation, shop);
+        } else if (operation === 'resolveOperation') {
+          const record=this.store.db.prepare('SELECT body FROM write_operations WHERE id=?').get(value.id);
+          const event=record&&JSON.parse(this.store.unseal(record.body));
+          if(!event||(!(user===this.owner&&!event.account)&&(await this.shops(user)).every(shop=>shop.id!==event.shopId||shop.owner!==user)))throw Error('Operation not available.');
+          this.store.endWrite(value.id,'reviewed',{resolution:'Seller reviewed remote state'});this.record(user,event.shopId,'Unconfirmed operation reviewed',value.id);
+          await this.reply(chat,'Marked reviewed. No Jumia request was repeated.',[home]);
         } else if (operation.startsWith('catalog')) { await this.catalog.select(user, chat, operation, value);
         } else if (operation === 'clearDropoff') {
           const shop = (await this.shops(user)).find(shop => shop.id === value && shop.owner === user);

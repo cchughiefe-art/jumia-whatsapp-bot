@@ -33,7 +33,7 @@ export class WhatsApp {
     if (this.closed) return;
     const auth = this.auth();
     // Suppress raw protocol logs: they can contain phone numbers and keys.
-    const sock = makeWASocket({ auth: auth.state, logger: pino({ level: 'silent' }), browser: Browsers.ubuntu('Chrome'), markOnlineOnConnect: false, syncFullHistory: false, getMessage: async () => undefined });
+    const sock = makeWASocket({ auth: auth.state, connectTimeoutMs:20000, defaultQueryTimeoutMs:20000, logger: pino({ level: 'silent' }), browser: Browsers.ubuntu('Chrome'), markOnlineOnConnect: false, syncFullHistory: false, getMessage: async () => undefined });
     this.sock = sock; let pairingRequested = false;
     sock.ev.on('creds.update', auth.save);
     sock.ev.on('connection.update', async update => {
@@ -95,3 +95,4 @@ export class WhatsApp {
   }
   stop() { this.closed = true; this.online = false; clearTimeout(this.reconnect); this.sock?.end(new Error('Service stopped')); }
 }
+

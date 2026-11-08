@@ -60,3 +60,19 @@ test('failing release verification never publishes a ready release', async t => 
   await assert.rejects(stageRelease(root,{sha:'a'.repeat(40),commit:{tree:{sha:'b'.repeat(40)}}},'token',fetcher,async(cmd,args)=>{if(args.includes('--test'))throw Error('verification failed');}),/verification failed/);
   await assert.rejects(readFile(join(root,'.updates','a'.repeat(40),'.ready')));
 });
+
+test('release compatibility rejects unknown readers and unsafe schema rollback',async()=>{
+  const {compatibleRelease}=await import('../auto-update.mjs');
+  assert.equal(compatibleRelease(undefined,2),false);
+  assert.equal(compatibleRelease({releaseProtocol:1,readSchemas:[1]},2),false);
+  assert.equal(compatibleRelease({releaseProtocol:1,readSchemas:[1,2]},2),true);
+  assert.equal(compatibleRelease({releaseProtocol:2,readSchemas:[2]},2),false);
+});
+
+test('candidate readiness requires a healthy response from the exact candidate release',async()=>{
+  const {candidateReady}=await import('../auto-update.mjs');
+  assert.equal(await candidateReady('http://localhost/readyz','new',async()=>Response.json({ok:true,release:'old'})),false);
+  assert.equal(await candidateReady('http://localhost/readyz','new',async()=>Response.json({ok:false,release:'new'})),false);
+  assert.equal(await candidateReady('http://localhost/readyz','new',async()=>Response.json({ok:true,release:'new'})),true);
+  assert.equal(await candidateReady('http://localhost/readyz','new',async()=>{throw Error('offline');}),false);
+});

@@ -94,3 +94,7 @@ Create/renew the token using [GitHub's official fine-grained token guide](https:
 ## SaaS operational hardening
 
 See [production operations and acceptance](docs/OPERATIONS.md) for durable shop alerts, per-seller quotas, encrypted audit events, daily verified backups, private diagnostics, recovery commands and deployment instructions. This remains a single-worker deployment; enterprise high-availability and live acceptance checks are documented explicitly. Install the updated root supervisor once to enable release test gating.
+
+## Version 2 runtime
+
+The service now uses seller-isolated workers, durable Telegram intake/text replies, independent background services, a write-recovery ledger and permission-aware cached documents. See [v2 architecture, upgrade and acceptance](docs/REBUILD-V2.md). Deploy the updated root supervisor once; preserve the existing encryption key and database. Database schema 2 deliberately rejects unsafe older readers.

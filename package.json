@@ -1,6 +1,6 @@
 {
   "name": "jumia-whatsapp-bot",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,8 +8,8 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/main.js",
-    "test": "node --test",
-    "check": "node --check src/main.js && node --check src/jumia.js && node --check src/commands.js && node --check src/whatsapp.js && node --check src/monitor.js && node --check src/store.js && node --check src/onboarding.js && node --check src/recovery.js && node --check src/product-manager.js && node --check src/seller-tools.js && node --check src/label-layouts.js && node --check auto-update.mjs && node --check src/operations.js && node --check src/queue-admin.js && node --check src/shipments.js",
+    "test": "node --test --test-concurrency=1",
+    "check": "node --check src/main.js && node --check src/jumia.js && node --check src/commands.js && node --check src/whatsapp.js && node --check src/monitor.js && node --check src/store.js && node --check src/onboarding.js && node --check src/recovery.js && node --check src/product-manager.js && node --check src/seller-tools.js && node --check src/label-layouts.js && node --check auto-update.mjs && node --check src/operations.js && node --check src/queue-admin.js && node --check src/shipments.js && node --check src/runtime.js && node --check src/privacy.js && node --check src/backup-transport.js && node --check src/orders.js",
     "keygen": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('base64'))\"",
     "reset-wa": "node --env-file-if-exists=.env src/reset-wa.js",
     "backup": "node --env-file-if-exists=.env src/recovery.js backup",

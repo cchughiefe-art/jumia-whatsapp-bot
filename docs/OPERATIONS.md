@@ -1,3 +1,7 @@
+# Version 2 supersedes the runtime details below
+
+For the current worker, database schema, upgrade, retention and recovery rules, read [REBUILD-V2.md](REBUILD-V2.md). The earlier hardening notes below describe the v1 baseline.
+
 # SaaS operations and production acceptance
 
 This release hardens the existing Telegram SaaS. It is **not a certification of enterprise readiness**. It runs one bot worker against one SQLite database and one WhatsApp sending session. Do not launch replicas against copies of the same database/session. High availability and horizontal scaling require a separate architecture and rollout.

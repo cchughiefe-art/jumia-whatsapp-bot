@@ -1,3 +1,6 @@
+import { orderMightBelong, verifiedOrder } from './orders.js';
+import { uploadSnapshot } from './backup-transport.js';
+import { TenantExecutor, Supervisor } from './runtime.js';
 import { shipmentStatuses, observeShipment, shipmentDetails } from './shipments.js';
 import { Operations, failureCode, authorizeOperations, verifiedBackup, operationsHandler } from './operations.js';
 import { randomUUID, randomInt, createHash } from 'node:crypto';
@@ -77,11 +80,27 @@ async function telegram(method, body) {
   return data.result;
 }
 
+let deliveringReplies = false;
+const telegramReplyWorkers=new TenantExecutor({concurrency:4,capacity:100});
+async function deliverTelegramReplies() {
+  if (deliveringReplies) return;
+  deliveringReplies = true;
+  try {
+    for(let pass=0;pass<20;pass++) {
+      const due=store.pendingReplies();if(!due.length)break;
+      await Promise.allSettled(due.map(row=>telegramReplyWorkers.submit(row.tenant,async()=>{
+        try {await telegram('sendMessage',row.body);store.replyDone(row.id);operations.success('telegramDelivery');}
+        catch(error){store.replyFailed(row.id,error.status);operations.fail('telegramDelivery',error);}
+      })));
+    }
+  } finally {deliveringReplies=false;}
+}
 async function telegramReply(chat, text, buttons) {
   const characters = Array.from(text);
   for (let i = 0; i < characters.length; i += 1800) {
-    await telegram('sendMessage', { chat_id: chat, text: characters.slice(i, i + 1800).join(''), ...(i + 1800 >= characters.length ? { reply_markup: { inline_keyboard: buttons === startMenu || text.startsWith('🏪 Seller Dashboard') || text.startsWith('🏪 Welcome to your seller dashboard') || buttons?.flat().some(button => ['home:menu','tools:home'].includes(button.callback_data)) ? buttons : [...(buttons || []), homeButton] } } : {}) });
+    store.replyQueued({ chat_id: chat, text: characters.slice(i, i + 1800).join(''), ...(i + 1800 >= characters.length ? { reply_markup: { inline_keyboard: buttons === startMenu || text.startsWith('🏪 Seller Dashboard') || text.startsWith('🏪 Welcome to your seller dashboard') || buttons?.flat().some(button => ['home:menu','tools:home'].includes(button.callback_data)) ? buttons : [...(buttons || []), homeButton] } } : {}) });
   }
+  await deliverTelegramReplies();
 }
 
 
@@ -330,7 +349,7 @@ function pendingUnpacked(items) {
     String(item.shipmentType).toLowerCase() === 'dropshipping');
 }
 
-async function sendShippingLabel(chat, label) {
+async function sendShippingLabel(chat, label, shopId) {
   if (typeof label.label !== 'string' || label.label.length > 25000000) throw new Error('Invalid shipping label size');
   const pdf = Buffer.from(label.label, 'base64');
   if (pdf.subarray(0, 5).toString() !== '%PDF-') throw new Error('Jumia did not return a PDF label');
@@ -340,7 +359,7 @@ async function sendShippingLabel(chat, label) {
   body.set('document', new Blob([pdf], { type: 'application/pdf' }), name + '-shipping-label.pdf');
   await telegram('sendDocument', body);
   sellerTools.record(String(chat), undefined, 'Shipping label downloaded', label.trackingNumber);
-  await sellerTools.offerLabel(chat, label);
+  await sellerTools.offerLabel(chat, label, shopId);
 }
 
 function rememberFulfillment(id) {
@@ -375,7 +394,7 @@ async function handleFulfillment(chat, action, tracking, scope) {
   if (step === 'pack' || step === 'ready' || step === 'label') {
     if (!orderIdPattern.test(key)) return;
     const items = await fulfillmentItems(key, orderApi, scope?.shopId);
-    const state = { id: randomUUID(), chat: String(chat), shopId: scope?.shopId, order: key, expires: Date.now() + 300000 };
+    const state = { id: randomUUID(), chat: String(chat), shopId: scope?.shopId, order: key, labelShopId: scope?.shopId || items[0]?.shopId, expires: Date.now() + 300000 };
     if (step === 'pack') {
       const eligible = pendingUnpacked(items);
       if (!eligible.length) return refresh(key);
@@ -453,7 +472,7 @@ async function handleFulfillment(chat, action, tracking, scope) {
       const result = await orderApi.request('/orders/print-labels', { method: 'POST', body: { orderItemIds: ids } });
       const label = result.success?.labels?.find(entry => entry.trackingNumber === number);
       if (!label) throw new Error('Jumia did not generate this package label');
-      return sendShippingLabel(chat, label);
+      return sendShippingLabel(chat, label, scope?.shopId || state.labelShopId);
     }
     Object.assign(state, { number, ids, step: 'confirmReady' });
     return telegramReply(chat, 'Mark package ' + number + ' Ready to Ship?',
@@ -596,9 +615,14 @@ const alertCodeHash = (shopId, code) => createHash('sha256').update(shopId + ':'
 const sellerTokenQueues = new Map();
 const sellerRequestQueues = new Map();
 
-function sellerShopApi(shop) {
+function sellerShopApi(shop, actor=shop.owner) {
+  const beforeRequest=(path,method)=>{
+    const current=store.get('sellerShop:'+shop.id),role=current?.owner===actor?'owner':current?.staff?.[actor];
+    if(!current||current.owner!==shop.owner||!['owner','viewer','packing'].includes(role))throw Error('Shop access was revoked.');
+    if(method!=='GET'&&role!=='owner'&&!(role==='packing'&&/^\/(?:v2\/)?orders\/(?:pack|ready-to-ship|print-labels)$/.test(path)))throw Error('This role cannot submit that operation.');
+  };
   if (shop.legacy) {
-    const client = new Jumia({ ...c, shopId: shop.id }, store);
+    const client = new Jumia({ ...c, shopId: shop.id, beforeRequest }, store);
     client.token = force => api.token(force);
     client.limited = fn => api.limited(fn);
     return client;
@@ -607,6 +631,8 @@ function sellerShopApi(shop) {
   if (!connection?.oauth) throw new Error('Shop connection missing');
   const scopedStore = {
     audit: event => store.audit({ ...event, account: shop.owner, shopId: shop.id }),
+    beginWrite: event=>store.beginWrite({...event,account:shop.owner,shopId:shop.id}),
+    endWrite: (...args)=>store.endWrite(...args),
     get: key => key === 'oauth' ? store.get(shop.credentialKey)?.oauth : undefined,
     set: (key, value) => {
       if (key !== 'oauth') throw new Error('Unexpected credential field');
@@ -615,7 +641,7 @@ function sellerShopApi(shop) {
       store.set(shop.credentialKey, { ...current, oauth: value });
     }
   };
-  const client = new Jumia({ clientId: connection.clientId, country: c.country, shopId: shop.id, signal: c.signal }, scopedStore);
+  const client = new Jumia({ clientId: connection.clientId, country: c.country, shopId: shop.id, signal: c.signal, beforeRequest }, scopedStore);
   let limiter = sellerRequestQueues.get(shop.credentialKey);
   if (!limiter) {
     limiter = { queue: Promise.resolve(), lastRequest: 0 };
@@ -712,6 +738,7 @@ async function configureAccountAlerts(user, chat, operation, input) {
   }
 }
 
+const sellerBackgroundWorkers = new TenantExecutor({concurrency:4,capacity:100});
 async function scanSellerAlerts() {
   let scanFailed = false;
   for (const user of store.get('sellerAlertAccounts') || []) {
@@ -727,20 +754,28 @@ async function scanSellerAlerts() {
     }
     store.set('sellerAlertShops', [...active]);
   }
-  for (const id of store.get('sellerAlertShops') || []) {
+  const allShops=store.get('sellerAlertShops')||[];
+  const startIndex=allShops.length?(store.get('sellerAlertScanOffset')||0)%allShops.length:0;
+  const ids=[...allShops.slice(startIndex),...allShops.slice(0,startIndex)].slice(0,20);
+  const scanResults=await Promise.allSettled(ids.map(id=>sellerBackgroundWorkers.submit(store.get('sellerShop:'+id)?.owner||id,async()=>{
     const shop = store.get('sellerShop:' + id);
     const key = 'sellerAlert:' + id;
     const setting = store.get(key);
-    if (!shop || !setting?.jid) continue;
+    if (!shop || !setting?.jid) return;
     try {
       const client = sellerShopApi(shop);
       const end = Date.now();
       let failed = false;
-      const start = Math.max(setting.cursor - 120000, end - 7 * 86400000);
+      const gap = end - setting.cursor;
+      if (gap > 89 * 86400000 && !setting.gapWarned) {
+        await telegramReply(shop.owner, shop.name + ': order discovery has a gap older than Jumia’s 89-day recovery window. Reconcile older orders in Vendor Center.');
+        store.set(key, { ...setting, gapWarned: true });
+      }
+      const start = Math.max(setting.cursor - 120000, end - 89 * 86400000);
       for await (const page of client.orders({ size: 25, sort: 'ASC', createdAfter: apiDate(start), createdBefore: apiDate(end) })) {
         for (const order of page) {
           try {
-            if (order.shopId?.toLowerCase() !== id || !orderIdPattern.test(order.id)) continue;
+            if (!orderMightBelong(order,id) || !orderIdPattern.test(order.id)) continue;
             const seen = 'sellerAlertSent:' + id + ':' + order.id;
             if (store.get(seen)) continue;
             const created = Date.parse(order.createdAt);
@@ -775,13 +810,18 @@ async function scanSellerAlerts() {
         store.set(key, { ...latest, cursor: end, enabledAt: setting.enabledAt || setting.cursor });
       }
     } catch (error) { scanFailed = true; operations.fail('sellerOrderScan', error); console.error('Connected seller order alert scan deferred', failureCode(error)); }
-  }
+  })));
+  for(const result of scanResults)if(result.status==='rejected'){scanFailed=true;operations.fail('sellerOrderScan',result.reason);}
+  store.set('sellerAlertScanOffset',allShops.length?(startIndex+ids.length)%allShops.length:0);
   if (!scanFailed) operations.success('sellerOrderScan');
   await deliverSellerNotifications();
 }
 
+let sendingSellerNotices=false;
 async function deliverSellerNotifications() {
-  if (!wa.online) return;
+  if (!wa.online || sendingSellerNotices) return;
+  sendingSellerNotices=true;
+  try {
   for (const notice of store.dueNotifications()) {
     const current = store.get('sellerShop:' + notice.tenant);
     const recipient = store.get('sellerAlert:' + notice.tenant);
@@ -799,6 +839,7 @@ async function deliverSellerNotifications() {
       operations.success('sellerAlertDelivery');
     } catch (error) { store.failNotification(notice.id, failureCode(error)); operations.fail('sellerAlertDelivery', error); }
   }
+  } finally {sendingSellerNotices=false;}
 }
 
 async function scanShipmentWatches() {
@@ -875,7 +916,7 @@ async function sellerDashboard(user, chat, action, args = []) {
     ...(role === 'owner' ? [orderButton('Manage products', 'tools:catalog'), orderButton('Update stock', 'tools:search'), orderButton('WhatsApp alerts', 'seller:alerts:' + shop.id), orderButton('Staff access', 'tools:staff')] : []), orderButton('Seller tools', 'tools:home'), ...back
   ]);
   if (!['orders', 'page', 'item', 'fulfill', 'watch', 'unwatch', 'stock', 'stageStock', 'confirmStock', 'stockStatus'].includes(operation)) return telegramReply(chat, 'Unknown shop action.', back);
-  const sellerApi = sellerShopApi(shop);
+  const sellerApi = sellerShopApi(shop,user);
   if (operation === 'stock') return telegramReply(chat, shop.name +
     '\nEnter /shop_stock ' + shop.id + ' SELLER_SKU NEW_TOTAL. You will see current stock before confirming.', back);
   if (operation === 'stageStock') {
@@ -983,17 +1024,13 @@ async function sellerDashboard(user, chat, action, args = []) {
   const orders = [];
   const status = pageSelection?.status || (Object.hasOwn(shipmentStatuses, argument) ? argument : undefined);
   const offset = pageSelection?.offset || 0;
-  const shipping = ['SHIPPED','DELIVERED','FAILED','RETURNED'].includes(status);
+  const shipping = Boolean(status);
   const dates = shipping ? {updatedAfter:apiDate(end-89*86400000),updatedBefore:apiDate(end)} : {createdAfter:apiDate(end-7*86400000),createdBefore:apiDate(end)};
   for await (const page of sellerApi.orders({ size: 25, sort: 'DESC', status, ...dates })) {
     for (const order of page) {
-      if (order.shopId?.toLowerCase() !== shop.id || !orderIdPattern.test(order.id)) continue;
-      if (status && order.status !== status) {
-        if (!order.hasMultipleStatus) continue;
-        const result = await sellerApi.items(order.id);
-        if (!result.items.some(item => item.status === status)) continue;
-      }
-      if (!orders.some(saved=>saved.id===order.id)) orders.push(order);
+      if (!orderIdPattern.test(order.id)) continue;
+      const verified=await verifiedOrder(sellerApi,order,shop.id,status);
+      if(verified&&!orders.some(saved=>saved.id===verified.id))orders.push(verified);
     }
     if (orders.length > offset+10) break;
   }
@@ -1015,17 +1052,13 @@ async function sellerDashboard(user, chat, action, args = []) {
   }
   for (const [token,link] of sellerOrderPages) if(link.expires<=end)sellerOrderPages.delete(token);
   while(sellerOrderPages.size>1000)sellerOrderPages.delete(sellerOrderPages.keys().next().value);
-  return telegramReply(chat, shop.name + '\n' + (shipmentStatuses[status] || 'Recent orders') + '\n' + (shipping ? 'Updated in the last 89 days' : 'Created in the last 7 days') + '\nPage ' + (offset/10+1) + '\n\n' + (buttons.length ? 'Tap an order for items, tracking numbers and status history.' : 'No shop-verified orders found in this period.'), [...buttons, ...(pagination.length ? [pagination] : []), orderButton('Order sections','tools:orderMenu'), ...back]);
+  return telegramReply(chat, shop.name + '\n' + (shipmentStatuses[status] || 'Recent orders') + '\n' + (shipping ? 'Updated in the last 89 days' : 'Created in the last 7 days') + '\nPage ' + (offset/10+1) + '\n\n' + (buttons.length ? 'Tap an order for items, tracking numbers and status history.' : 'No shop-verified orders found in this period.'), [...buttons, ...(pagination.length ? [pagination] : []), orderButton('Refresh orders','seller:orders:'+shop.id+(status?':'+status:'')), orderButton('Order sections','tools:orderMenu'), ...back]);
 }
 
-async function pollTelegram() {
-  let offset;
-  while (!telegramStop.signal.aborted) {
-    try {
-      const updates = await telegram('getUpdates', { offset, timeout: 20, allowed_updates: ['message', 'callback_query'] });
+const telegramWorkers = new TenantExecutor({concurrency:4,capacity:200});
+async function processTelegramUpdate(incoming) {
+  const updates=[incoming];
       for (const update of updates) {
-        if (telegramStop.signal.aborted) return;
-        offset = update.update_id + 1;
         const callback = update.callback_query;
         const message = callback?.message || update.message;
         const user = String((callback?.from || message?.from)?.id);
@@ -1088,7 +1121,7 @@ async function pollTelegram() {
         }
         const shopChoice = input.match(/^\/myshops\s+([a-f0-9]{16})(?:\s+([1-9]\d?))?$/);
         if (/^\/credentials(?:\s|$)/.test(input)) {
-          const remove = () => telegram('deleteMessage', { chat_id: message.chat.id, message_id: message.message_id });
+          const remove = () => update.credentialsDeleted ? Promise.resolve(true) : telegram('deleteMessage', { chat_id: message.chat.id, message_id: message.message_id });
           if (!onboarding) {
             const removed = await remove().catch(() => false);
             await telegramReply(message.chat.id, removed ? 'Seller signup is not configured on this server.' : 'Delete your credential message manually.');
@@ -1269,13 +1302,54 @@ async function pollTelegram() {
         }
         if (reply) await telegramReply(message.chat.id, reply.replace('Jumia WhatsApp controls', 'Jumia Telegram controls').replaceAll('!j ', '/'), command === 'help' ? startMenu : undefined);
       }
-    } catch (error) {
-      if (telegramStop.signal.aborted) return;
-      operations.fail('telegram', error);
-      console.error('Telegram polling or reply failed; retrying', networkFailureCode(error));
-      await delay(5000, undefined, { signal: telegramStop.signal }).catch(() => {});
-    }
+}
+async function executeTelegramJob(update) {
+  if(c.closing)return;
+  const id=update.update_id;
+  store.updateState(id,'running');
+  try {await processTelegramUpdate(update);store.updateState(id,'done');}
+  catch(error) {store.updateState(id,'review');operations.fail('telegramWorker',error);const message=update.callback_query?.message||update.message;try{if(message?.chat?.id)await telegramReply(message.chat.id,'This action could not finish. Refresh the order or product and check Activity before submitting another change.');}catch{console.error('Worker recovery response could not be queued');}}
+}
+async function pollTelegram() {
+  let offset=store.get('telegramOffset');
+  // Interrupted jobs are never blindly replayed: some may have written upstream.
+  for(const row of store.db.prepare("SELECT * FROM telegram_jobs WHERE state IN ('pending','running') ORDER BY id").all()) {
+    if(row.state==='running') {store.updateState(row.id,'review');await telegramReply(row.tenant,'The server restarted during your last action. Check Activity or refresh the order/product before submitting another change.');continue;}
+    let update;try{update=JSON.parse(store.unseal(row.body));}catch(error){store.updateState(row.id,'review');operations.fail('telegramInbox',error);continue;}
+    if(update.credentialsRedacted){store.updateState(row.id,'review');await telegramReply(row.tenant,'Seller setup was interrupted. Send /connect to restart it.');continue;}
+    if(telegramWorkers.pending.length>=190)await telegramWorkers.drain();
+    telegramWorkers.submit(row.tenant,()=>executeTelegramJob(update)).catch(error=>operations.fail('telegramWorker',error));
   }
+  try {
+    while(!telegramStop.signal.aborted) {
+      try {
+        const updates=await telegram('getUpdates',{offset,timeout:20,limit:50,allowed_updates:['message','callback_query']});
+        operations.success('telegram');
+        for(const update of updates) {
+          const message=update.callback_query?.message||update.message;
+          const user=String((update.callback_query?.from||message?.from)?.id);
+          if(message?.chat?.type!=='private'||String(message.chat.id)!==user){offset=update.update_id+1;store.set('telegramOffset',offset);continue;}
+          if(telegramWorkers.pending.length>=190) {await telegramWorkers.drain();}
+          let saved=update;
+          if(/^\/credentials(?:\s|$)/.test(message.text||'')) {
+            try {if(await telegram('deleteMessage',{chat_id:message.chat.id,message_id:message.message_id})!==true)throw Error('Deletion not confirmed');update.credentialsDeleted=true;}
+            catch {await telegramReply(user,'Delete your credential message manually; setup was not processed.');offset=update.update_id+1;store.set('telegramOffset',offset);continue;}
+            saved={update_id:update.update_id,credentialsRedacted:true};
+          }
+          if(telegramWorkers.pending.filter(job=>job.tenant===user).length>=10 || !store.allowRequest('telegramIntake:'+user)) {
+            if((store.get('intakeNotice:'+user)||0)<Date.now()-60000){store.set('intakeNotice:'+user,Date.now());store.replyQueued({chat_id:user,text:'Your earlier requests are still being processed, or you reached the request limit. This request was not accepted. Wait a minute and try again.'});}
+            offset=update.update_id+1;store.set('telegramOffset',offset);continue;
+          }
+          if(store.receiveUpdate(saved,user))telegramWorkers.submit(user,()=>executeTelegramJob(update)).catch(error=>operations.fail('telegramWorker',error));
+          offset=update.update_id+1;
+        }
+      } catch(error) {
+        if(telegramStop.signal.aborted)break;
+        operations.fail('telegram',error);console.error('Telegram polling failed',failureCode(error));
+        await delay(5000,undefined,{signal:telegramStop.signal}).catch(()=>{});
+      }
+    }
+  } finally {await telegramWorkers.drain();}
 }
 
 function jumiaPhoto(value) {
@@ -1381,8 +1455,26 @@ commands = new Commands(api, store, c, monitor);
 const sellerTools = new SellerTools({
   store, config: c, owner: telegramOwner, ownerApi: api, wa, reply: telegramReply, telegram,
   getApi: sellerShopApi, stock: readGlobalStock, photo: catalogPhoto,
-  dashboard: sellerDashboard, begin: user => onboarding.begin(user), alerts: configureAccountAlerts
+  dashboard: sellerDashboard, begin: user => onboarding.begin(user), cancel:user=>onboarding.cancel(user), alerts: configureAccountAlerts
 });
+async function recoverWriteFeeds() {
+  for(const row of store.db.prepare("SELECT id,body FROM write_operations WHERE state='accepted'").all()) {
+    const event=JSON.parse(store.unseal(row.body)),id=event.result?.feedId;
+    if(!id||!orderIdPattern.test(id)||!event.path.startsWith('/feeds/products/'))continue;
+    const product=event.payload?.products?.[0];if(!product?.sellerSku)continue;
+    store.transaction(()=>{
+      if(event.account && event.shopId) {
+        const shop=store.get('sellerShop:'+event.shopId);if(!shop||shop.owner!==(event.account||telegramOwner))return;
+        if(!store.get('toolFeed:'+id)&&!store.get('sellerFeed:'+id))store.set('toolFeed:'+id,{createdAt:event.at,user:shop.owner,shopId:shop.id,kind:'Recovered '+event.path.split('/').at(-1)+' submission',variant:{id:product.id,sku:product.sellerSku},target:product.stock??''});
+      }else {
+        const pending=store.get('pendingFeeds')||[];
+        if(!pending.some(feed=>feed.id===id))store.set('pendingFeeds',[...pending,{id,label:'Recovered '+product.sellerSku,createdAt:event.at}]);
+      }
+      store.db.prepare("UPDATE write_operations SET state='tracked' WHERE id=?").run(row.id);
+    });
+  }
+}
+
 async function deliverTelegramNotices() {
   const notices = store.db.prepare("SELECT id, text FROM outbox WHERE text LIKE 'Jumia feed %' ORDER BY id LIMIT 20").all().map(row => store.decodeNotice(row));
   for (const notice of notices) {
@@ -1456,40 +1548,32 @@ async function deliverOrderNotices() {
 
 const heartbeat = setInterval(() => { if (!store.heartbeat()) { console.error('Lost database lease'); shutdown(1); } }, 30000);
 let stopped = false, timer, running = Promise.resolve();
+const supervisor = new Supervisor((name,error)=>{operations.fail(name,error);console.error('Background service deferred',name,failureCode(error));});
 async function tick() {
-  if (stopped) return;
-  running = (async () => {
-    try { await monitor.scan(); operations.success('jumia'); } catch (e) { operations.fail('jumia', e); console.error('Order polling failed:', networkFailureCode(e)); }
-    try { await monitor.checkFeeds(); } catch (e) { console.error('Feed polling failed:', e.message); }
-    if (telegramEnabled) {
-      await Promise.all([
-        deliverTelegramNotices().catch(() => console.error('Telegram update result delivery deferred')),
-        wa.online ? deliverOrderNotices().catch(() => console.error('WhatsApp order alert delivery deferred')) : undefined
-      ]);
-    } else if (wa.online) {
-      try { await monitor.deliver(); } catch { console.error('Order alert delivery deferred'); }
-    }
-    if (wa.online) await deliverOrderPhotos().catch(() => console.error('WhatsApp photo delivery deferred'));
-    if (telegramEnabled) {
-      await scanShipmentWatches();
-      await scanSellerAlerts();
-      await scanStockWatches();
-      await sellerTools.tick().catch(() => console.error('Seller tools background check deferred'));
-    }
-  })();
-  await running;
-  await scheduledBackup();
-  if (!stopped) timer = setTimeout(tick, c.pollSeconds * 1000);
+  const service=(name,work)=>supervisor.add(name,c.pollSeconds*1000,async()=>{await work();operations.success(name);});
+  service('jumia',()=>monitor.scan());service('ownerFeeds',()=>monitor.checkFeeds());service('writeRecovery',recoverWriteFeeds);
+  if(telegramEnabled){
+    service('telegramReplies',deliverTelegramReplies);service('feedReplies',deliverTelegramNotices);
+    service('ownerAlerts',async()=>{if(wa.online)await deliverOrderNotices();});
+    service('sellerAlerts',scanSellerAlerts);service('sellerDelivery',deliverSellerNotifications);service('shipmentTracking',scanShipmentWatches);
+    service('stockWatches',scanStockWatches);service('sellerTools',()=>sellerTools.tick());
+  }else service('ownerAlerts',async()=>{if(wa.online)await monitor.deliver();});
+  service('photos',async()=>{if(wa.online)await deliverOrderPhotos();});
+  supervisor.add('backup',3600000,scheduledBackup);supervisor.add('retention',86400000,()=>store.prune());
 }
 const backupDirectory = resolve(process.env.BACKUP_DIR || process.env.DATA_DIR || './data', process.env.BACKUP_DIR ? '.' : 'backups');
 let backupTask;
 async function scheduledBackup() {
   if (backupTask) return backupTask;
   const last = store.get('operations:lastBackup');
-  if (last?.at > Date.now() - 86400000) return;
+  const remote=store.get('operations:remoteBackup');
+  if (last?.at > Date.now() - 86400000 && (!process.env.BACKUP_UPLOAD_URL || remote?.at >= last.at)) return;
   // Failure backoff prevents a full disk from causing a backup storm every polling cycle.
   if (store.get('operations:backupRetry') > Date.now()) return;
-  backupTask = verifiedBackup(store, backupDirectory).then(() => operations.success('backup')).catch(error => {
+  backupTask = verifiedBackup(store, backupDirectory).then(async path => {
+    operations.success('backup');
+    if(process.env.BACKUP_UPLOAD_URL){await uploadSnapshot(path,store.key,process.env.BACKUP_UPLOAD_URL,fetch,c.signal);store.set('operations:remoteBackup',{at:Date.now(),uploaded:true});operations.success('remoteBackup');}
+  }).catch(error => {
     store.set('operations:backupRetry', Date.now() + 3600000); operations.fail('backup', error);
     console.error('Verified backup failed', failureCode(error));
   }).finally(() => { backupTask = undefined; });
@@ -1499,14 +1583,14 @@ const server = createServer(operationsHandler({
   operations, token: process.env.OPERATIONS_TOKEN,
   status: () => ({
     live: !stopped, whatsapp: wa.online, lastOrderCheck: monitor.health.lastSuccess,
-    ready: !stopped && wa.online && monitor.health.lastSuccess && Date.now() - Date.parse(monitor.health.lastSuccess) < Math.max(c.pollSeconds * 4000, 180000) && !monitor.health.lastError
+    ready: !stopped && (!telegramEnabled || (operations.signals.get('telegram')?.lastSuccess > Date.now()-90000 && !operations.signals.get('telegram')?.failures)) && !store.notificationStats().dead && store.operationalBacklog().notices.oldestSeconds<900 && store.operationalBacklog().replies.oldestSeconds<300 && wa.online && monitor.health.lastSuccess && Date.now() - Date.parse(monitor.health.lastSuccess) < Math.max(c.pollSeconds * 4000, 180000) && !monitor.health.lastError
   })
 }));
 server.listen(number('PORT', 3000, 1, 65535), process.env.HEALTH_HOST || '127.0.0.1');
 async function shutdown(code = 0) {
   if (stopped) return;
-  stopped = true; telegramStop.abort(); clearInterval(heartbeat); clearTimeout(timer); wa.stop(); server.close();
-  await telegramTask; await running.catch(() => {}); if (backupTask) await backupTask; await wa.serial.catch(() => {});
+  stopped = true; c.closing=true; telegramStop.abort(); clearInterval(heartbeat); clearTimeout(timer); wa.stop(); server.close();
+  await telegramTask; await supervisor.stop(); await running.catch(() => {}); if (backupTask) await backupTask; await wa.serial.catch(() => {});
   store.release(); store.close(); process.exit(code);
 }
 process.on('SIGINT', () => shutdown()); process.on('SIGTERM', () => shutdown());

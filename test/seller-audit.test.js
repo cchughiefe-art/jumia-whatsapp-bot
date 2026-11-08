@@ -1,3 +1,6 @@
+import { orderMightBelong, verifiedOrder } from '../src/orders.js';
+import { uploadSnapshot } from '../src/backup-transport.js';
+import { TenantExecutor, Supervisor } from '../src/runtime.js';
 import { shipmentStatuses, observeShipment, shipmentDetails } from '../src/shipments.js';
 import { Operations, failureCode, authorizeOperations, verifiedBackup } from '../src/operations.js';
 import test from 'node:test';
@@ -61,7 +64,7 @@ function harness(t, realLimiter = false) {
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
   }
   context = vm.createContext({
-    shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
+    orderMightBelong, verifiedOrder, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
     resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
     fetch: fetcher, delay: async () => {}, WhatsApp: WA,
     console: { error: (...args) => logs.push(args), log: () => {} },
@@ -72,7 +75,7 @@ function harness(t, realLimiter = false) {
   vm.runInContext(source + `\nglobalThis.audit = {
     store, api, wa, c, stop: telegramStop, pollTelegram, configureAccountAlerts,
     configureSellerAlerts, scanSellerAlerts, deliverSellerNotifications, deliverOrderPhotos, deliverOrderNotices,
-    sellerDashboard, scanShipmentWatches, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment,
+    sellerDashboard, recoverWriteFeeds, deliverTelegramReplies, scanShipmentWatches, sellerStockDrafts, sellerOrderLinks, sellerShopApi, handleFulfillment,
     fulfillmentSessions, sendWhatsAppNotice, itemMoney, sellerTools
   };`, context);
   const app = context.audit;
@@ -105,7 +108,7 @@ function harness(t, realLimiter = false) {
     };
     await app.pollTelegram();
   }
-  return { app, connect, sent, replies, calls, logs, dispatch, dir, failTelegram: () => { failTelegram = true; }, setHandler: fn => { handler = fn; } };
+  return { app, connect, sent, replies, calls, logs, dispatch, dir, failTelegram: () => { failTelegram = true; }, recoverTelegram: () => { failTelegram = false; }, setHandler: fn => { handler = fn; } };
 }
 
 function item(shop = shopA, extra = {}) {
@@ -285,7 +288,7 @@ test('packing with a caller code uses V2; an ambiguous timeout checks status wit
 
 test('PDF labels are validated and sent as documents for the selected package', async t => {
   const h = harness(t); const state = { id: randomUUID(), chat: user, order: orderId,
-    step: 'label', expires: Date.now() + 60000, groups: [['TRACK', [itemId]]] };
+    step: 'label', labelShopId: shopA, expires: Date.now() + 60000, groups: [['TRACK', [itemId]]] };
   h.app.fulfillmentSessions.set(user, state);
   const client = { request: async () => ({ success: { labels: [{ trackingNumber: 'TRACK', label: Buffer.from('%PDF-test').toString('base64') }] } }) };
   await h.app.handleFulfillment(user, 'package:' + state.id + ':0', undefined, { api: client });
@@ -353,7 +356,8 @@ test('a failed Telegram verification reply still leaves all shop destinations co
   // The account helper runs its synchronization in finally.
   const setting = h.app.store.get('sellerAlert:account:' + user);
   h.failTelegram();
-  await assert.rejects(h.app.configureAccountAlerts(user, user, 'alertVerify', code));
+  await h.app.configureAccountAlerts(user, user, 'alertVerify', code);
+  assert.equal(h.app.store.pendingReplies(Date.now()+60000).length,1);
   assert.equal(h.app.store.get('sellerAlert:' + shopA).jid, setting.challenge.jid);
   assert.equal(h.app.store.get('sellerAlert:' + shopB).jid, setting.challenge.jid);
 });
@@ -634,4 +638,72 @@ test('mixed-status shipping orders are checked against scoped items and staff ca
   assert.ok(!buttons.some(b=>b.text.includes('Follow on WhatsApp')));
   await h.app.sellerDashboard(other,other,action.replace('seller:item:','seller:watch:'));
   assert.match(h.replies.at(-1).body.text,/Only the shop owner/);
+});
+
+test('failed dashboard replies persist and retry without replaying the incoming action',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.failTelegram();
+  await h.dispatch([{text:'/start'}]);
+  const row=h.app.store.db.prepare('SELECT state FROM telegram_jobs').get();assert.equal(row.state,'done');
+  assert.equal(h.app.store.db.prepare('SELECT COUNT(*) n FROM telegram_replies').get().n,1);
+  h.recoverTelegram();h.app.store.db.prepare('UPDATE telegram_replies SET available=0').run();
+  await h.app.deliverTelegramReplies();assert.match(textReplies(h),/Seller Dashboard/);
+  assert.equal(h.app.store.db.prepare('SELECT COUNT(*) n FROM telegram_replies').get().n,0);
+});
+test('restart marks interrupted jobs for review without repeating a possible write',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.app.store.receiveUpdate({update_id:999,message:{text:'/confirm old',chat:{id:user,type:'private'},from:{id:user}}},user);
+  h.app.store.updateState(999,'running');
+  await h.dispatch([]);
+  assert.equal(h.app.store.db.prepare('SELECT state FROM telegram_jobs WHERE id=999').get().state,'review');
+  assert.match(textReplies(h),/server restarted/);assert.equal(h.calls.length,0);
+});
+test('order discovery recovers a two-week outage using the persisted cursor',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const cursor=Date.now()-14*86400000;
+  h.app.store.set('sellerAlertShops',[shopA]);h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net',cursor});
+  h.setHandler(url=>{assert.ok(Date.parse(url.searchParams.get('createdAfter')+'Z')<Date.now()-13*86400000);return Response.json({orders:[]});});
+  await h.app.scanSellerAlerts();assert.ok(h.app.store.get('sellerAlert:'+shopA).cursor>cursor);
+});
+
+test('pending orders include the documented shopIds array and item-level status without a summary status',async t=>{
+  const h=harness(t);h.connect(shopA,'Glorious Emporium');
+  h.setHandler(url=>url.pathname==='/orders'
+    ?Response.json({orders:[{id:orderId,number:'1357419726',shopIds:[shopA],createdAt:new Date().toISOString()}]})
+    :Response.json({orderId,items:[item(shopA,{status:'PENDING'})]}));
+  await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':PENDING');
+  assert.doesNotMatch(textReplies(h),/No shop-verified orders/);
+  const button=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.text.includes('1357419726'));
+  assert.ok(button);await h.app.sellerDashboard(user,user,button.callback_data);assert.match(textReplies(h),/GLASS/);
+});
+test('array-based pending summaries cannot admit another shop through mismatched items',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.setHandler(url=>url.pathname==='/orders'?Response.json({orders:[{id:orderId,number:'foreign',shopIds:[shopA]}]}):Response.json({orderId,items:[item(shopB)]}));
+  await assert.rejects(h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':PENDING'),/shop/i);
+});
+
+test('staff revoked while a Jumia write is queued cannot submit it later',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const shop={...h.app.store.get('sellerShop:'+shopA),staff:{[other]:'packing'}};
+  h.app.store.set('sellerShop:'+shopA,shop);
+  const api=h.app.sellerShopApi(shop,other);let release,queued;const waiting=new Promise(resolve=>{queued=resolve;});
+  api.limited=async fn=>{queued();await new Promise(resolve=>{release=resolve;});return fn();};
+  const request=api.request('/orders/ready-to-ship',{method:'POST',body:{orderItemIds:[itemId]}});
+  const rejected=assert.rejects(request,/revoked/);await waiting;
+  h.app.store.set('sellerShop:'+shopA,{...shop,staff:{}});release();await rejected;
+  assert.equal(h.calls.length,0);
+});
+test('credential intake deletes secrets before persistence and never stores the original message',async t=>{
+  const h=harness(t);
+  await h.dispatch([{text:'/credentials private-client private-refresh-token'}]);
+  const row=h.app.store.db.prepare('SELECT body FROM telegram_jobs').get();
+  assert.doesNotMatch(h.app.store.unseal(row.body),/private-client|private-refresh-token/);
+  assert.ok(h.replies.some(entry=>entry.method==='deleteMessage'));
+});
+
+test('a feed accepted before a crash is recovered from the ledger without submitting it again',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  const operation=h.app.store.beginWrite({at:Date.now(),account:user,shopId:shopA,path:'/feeds/products/stock',payload:{products:[{sellerSku:'GLASS',id:itemId,stock:7}]}});
+  h.app.store.endWrite(operation,'accepted',{feedId});
+  await h.app.recoverWriteFeeds();await h.app.recoverWriteFeeds();
+  assert.equal(h.app.store.get('toolFeed:'+feedId).target,7);
+  assert.equal(h.app.store.db.prepare('SELECT state FROM write_operations WHERE id=?').get(operation).state,'tracked');
+  assert.equal(h.calls.length,0);
 });
