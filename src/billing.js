@@ -1,6 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto';
 
-export const bundles = Object.freeze({ single: { name:'1 order', amount:20, credits:1 }, bundle: { name:'30 orders', amount:500, credits:30 } });
+export const bundles = Object.freeze({ single: { name:'1 order', amount:20, credits:1 }, bundle: { name:'30 orders', amount:500, credits:30 }, sixty: { name:'60 orders', amount:1000, credits:60 } });
 const hash = value => createHash('sha256').update(value).digest('hex');
 const person = value => /^[1-9]\d{0,15}$/.test(value || '');
 export class Billing {
@@ -28,7 +28,8 @@ export class Billing {
   }
   saveBank(actor, input) {
     if(actor!==this.owner)throw Error('Only the bot owner can set payment details.');
-    const fields=input.split('|').map(s=>s.trim());
+    const plain=input.trim().match(/^(.+?)\s+(\d{10})\s+(.+)$/);
+    const fields=input.includes('|')?input.split('|').map(s=>s.trim()):plain?plain.slice(1).map(s=>s.trim()):[];
     if(fields.length!==3 || !/^[\p{L}\p{N} .&'()-]{2,80}$/u.test(fields[0]) || !/^\d{10}$/.test(fields[1]) || !/^[\p{L}\p{N} .&'()-]{2,100}$/u.test(fields[2]))throw Error('Use /billing_bank BANK NAME | 10-DIGIT ACCOUNT NUMBER | ACCOUNT NAME');
     const prior=this.store.get('billingSettings')||{};
     this.store.set('billingSettings',{...prior,bank:fields[0],number:fields[1],name:fields[2]});

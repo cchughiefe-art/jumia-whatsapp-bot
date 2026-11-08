@@ -8,7 +8,7 @@ export class BillingUI {
     if(shops.length&&!shops.some(s=>s.owner===user))return this.t.reply(chat,'Billing belongs to the shop owner. Your staff access does not require separate order credits.',[home]);
     const a=this.b.account(user),w=this.b.balance(user),invoices=this.b.invoices(user);
     return this.t.reply(chat,'💳 Order credits\n\n'+(a.mode==='free'?'Your existing free access is preserved. No order charges apply.':'Available: '+w.available+' orders\nReserved for pending alerts: '+w.held+'\nUsed: '+w.used+' orders')+
-      '\n\nNGN 20 for 1 order\nNGN 500 for 30 orders · save NGN 100\nManual bank transfer only. Credits are added after the owner confirms receipt.\n\nOne credit covers a new unique order across both channels, retries and later status updates. Old imports are not charged. Reserved credits are not completed charges.\n\n'+
+      '\n\nNGN 20 for 1 order\nNGN 500 for 30 orders · save NGN 100\nNGN 1,000 for 60 orders · save NGN 200\nManual bank transfer only. Credits are added after the owner confirms receipt.\n\nOne credit covers a new unique order across both channels, retries and later status updates. Old imports are not charged. Reserved credits are not completed charges.\n\n'+
       (invoices.length?'Recent invoices\n'+invoices.slice(0,5).map(i=>i.id.slice(0,8)+' · NGN '+i.amount+' · '+i.credits+' orders · '+i.state).join('\n'):'No invoices yet.'),[
       ...(a.mode==='credits'?Object.entries(bundles).map(([key,b])=>this.t.choice(user,'billingBuy',key,'NGN '+b.amount+' · '+b.credits+' order'+(b.credits===1?'':'s'))):[]),
       ...invoices.slice(0,5).map(i=>this.t.choice(user,'billingInvoice',i.id,'Invoice '+i.id.slice(0,8)+' · '+i.state)),
@@ -40,7 +40,7 @@ export class BillingUI {
     if(user!==this.t.owner)throw Error('Only the bot owner can open billing administration.');
     const s=this.t.store.get('billingSettings')||{},reviews=this.b.invoices(user,true);
     const paid=this.t.store.db.prepare("SELECT body FROM billing_invoices WHERE state='paid'").all().reduce((n,r)=>n+JSON.parse(this.t.store.unseal(r.body)).amount,0);
-    return this.t.reply(chat,'Billing administration\nNGN 20 per order · NGN 500 for 30 orders\nAutomatic checkout: off\nNew-seller credits billing: '+(s.enabled?'enabled':'not enabled')+
+    return this.t.reply(chat,'Billing administration\nNGN 20 per order · NGN 500 for 30 orders · NGN 1,000 for 60 orders\nAutomatic checkout: off\nNew-seller credits billing: '+(s.enabled?'enabled':'not enabled')+
       '\nExisting free accounts stay free.\n\n'+(s.number?'Receiving account\n'+s.bank+'\n'+s.number+'\n'+s.name:'Receiving bank details are not configured. New charges cannot be enabled yet.')+
       '\n\nConfirmed payments: NGN '+paid+'\nPayments awaiting review: '+this.t.store.db.prepare("SELECT COUNT(*) n FROM billing_invoices WHERE state='review'").get().n+
       '\nConfirm actual money received before approving. One bank reference can credit only one invoice.',[
@@ -68,7 +68,12 @@ export class BillingUI {
       return true;
     }
     if(isCommand){
-      if(input.startsWith('/billing_bank')){this.b.saveBank(user,input.replace(/^\/billing_bank\s*/,''));await this.admin(user,chat);}
+      if(input.startsWith('/billing_bank')){
+        if(user!==this.t.owner)throw Error('Only the bot owner can set receiving bank details.');
+        const value=input.replace(/^\/billing_bank\s*/,'');
+        if(value){this.b.saveBank(user,value);this.t.flows.delete(user);await this.admin(user,chat);}
+        else {this.t.flows.set(user,{kind:'billingBank',expires:Date.now()+600000});await reply('Send the bank name, 10-digit account number and account name in one message.\nExample: BANK NAME 0123456789 ACCOUNT NAME\nYou can also separate the three details with |. These details will be shown to paying sellers.',[row('Billing administration','billingAdmin'),home]);}
+      }
       else await this.page(user,chat);
       return true;
     }
@@ -80,7 +85,7 @@ export class BillingUI {
     else if(op==='billingBank'){
       if(user!==this.t.owner)throw Error('Only the bot owner can set receiving bank details.');
       this.t.flows.set(user,{kind:'billingBank',expires:Date.now()+600000});
-      await reply('Send the receiving bank details as:\nBANK NAME | 10-DIGIT ACCOUNT NUMBER | ACCOUNT NAME\n\nThese details will be shown to paying sellers. Never send a PIN, password, BVN, card details or OTP.',[row('Billing administration','billingAdmin'),home]);
+      await reply('Send the bank name, 10-digit account number and account name in one message.\nExample: BANK NAME 0123456789 ACCOUNT NAME\nYou can also separate the three details with |.\n\nThese details will be shown to paying sellers. Never send a PIN, password, BVN, card details or OTP.',[row('Billing administration','billingAdmin'),home]);
     }else{
       const link=this.t.links.get(key);
       if(!link||link.user!==user||link.kind!==op||link.expires<=Date.now())throw Error('Billing button expired. Open Billing again.');
@@ -102,7 +107,7 @@ export class BillingUI {
       }else if(op==='billingRejectConfirm'){this.b.reject(user,v);await this.admin(user,chat);}
       else if(op==='billingEnable'){
         if(user!==this.t.owner)throw Error('Only the bot owner can enable billing.');
-        await reply('Enable order credits for NEW sellers?\nNGN 20 = 1 order; NGN 500 = 30 orders. Existing free accounts remain free. New order alerts wait when credits run out; order-management tools remain available. Manual payments only.',[this.t.choice(user,'billingEnableConfirm',{},'Enable for new sellers'),home]);
+        await reply('Enable order credits for NEW sellers?\nNGN 20 = 1 order; NGN 500 = 30 orders; NGN 1,000 = 60 orders. Existing free accounts remain free. New order alerts wait when credits run out; order-management tools remain available. Manual payments only.',[this.t.choice(user,'billingEnableConfirm',{},'Enable for new sellers'),home]);
       }else if(op==='billingEnableConfirm'){this.b.enable(user);await this.admin(user,chat);}
       else throw Error('Unknown billing action.');
     }

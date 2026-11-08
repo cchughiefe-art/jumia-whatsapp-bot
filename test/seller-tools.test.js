@@ -258,6 +258,18 @@ test('billing UI submits claims without credits and requires owner bank verifica
   await f.tools.handle(owner,owner,'',confirm);assert.equal(b.balance(user).available,30);
 });
 
+test('bank setup accepts natural replies and a bare command opens the form without enabling billing',async t=>{
+  const f=fixture(t);
+  await f.tools.handle(owner,owner,'/billing_bank');assert.match(f.replies.at(-1).text,/one message/);
+  assert.equal(f.tools.flows.get(owner).kind,'billingBank');
+  await f.tools.handle(owner,owner,'OPay 0123456789 Courage Test');
+  assert.equal(f.store.get('billingSettings').bank,'OPay');assert.equal(f.store.get('billingSettings').number,'0123456789');assert.equal(f.store.get('billingSettings').name,'Courage Test');
+  assert.equal(f.store.get('billingSettings').enabled,undefined);
+  await f.tools.handle(owner,owner,'/billing_bank 9PSB 1111111111 Test Merchant');assert.equal(f.store.get('billingSettings').bank,'9PSB');
+  await f.tools.handle(owner,owner,'/billing_bank Test Bank | 2222222222 | Test Account');assert.equal(f.store.get('billingSettings').bank,'Test Bank');
+  await f.tools.handle(other,other,'/billing_bank Other Bank 3333333333 Other Name');assert.equal(f.store.get('billingSettings').number,'2222222222');
+});
+
 test('staff dashboard retains the layout without exposing owner settings', async t => {
   const f = fixture(t); f.connect(user);
   const shop = f.store.get('sellerShop:' + shopId);

@@ -36,6 +36,14 @@ test('payment claims do not add credits and manual receipt approval is exact, au
   assert.equal(f.b.approve(owner,i.id,'BANK-001',500).replayed,true);assert.equal(f.b.balance(user).available,30);
   assert.equal(f.b.invoice(i.id,user).state,'paid');assert.ok(!f.store.db.prepare('SELECT body FROM billing_invoices WHERE id=?').get(i.id).body.includes('CLAIM-123456'));
 });
+
+test('NGN1000 purchase credits exactly sixty orders after manual approval and never doubles on replay',t=>{
+  const f=fixture(t),i=f.b.create(user,'sixty');assert.equal(i.amount,1000);assert.equal(i.credits,60);
+  f.b.report(user,i.id,'CLAIM-123456');assert.equal(f.b.balance(user).available,0);
+  assert.throws(()=>f.b.approve(owner,i.id,'BANK-1000-123456',500),/match exactly/);
+  f.b.approve(owner,i.id,'BANK-1000-123456',1000);f.b.approve(owner,i.id,'BANK-1000-123456',1000);
+  assert.equal(f.b.balance(user).available,60);assert.equal(f.b.invoice(i.id,user).amount,1000);
+});
 test('one verified bank reference cannot credit another invoice, even with different letter case',t=>{
   const f=fixture(t);f.paid('single','Bank-Actual-1234');const i=f.b.create(other,'bundle');f.b.report(other,i.id,'CLAIM-234567');
   assert.throws(()=>f.b.approve(owner,i.id,'BANK-ACTUAL-1234',500),/already credited/);
