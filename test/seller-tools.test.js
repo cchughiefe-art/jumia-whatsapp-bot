@@ -225,8 +225,9 @@ test('seller dashboards share a compact layout while names and settings stay iso
   f.connect(other, secondShop, 'Other Seller');
   await f.tools.menu(user, user);
   const first = f.replies.at(-1);
-  assert.equal(first.buttons.length, 3);
-  assert.equal(first.buttons.flat().length, 6);
+  assert.equal(first.buttons.length, 5);
+  assert.equal(first.buttons.flat().length, 9);
+  assert.ok(first.buttons.flat().some(b => b.callback_data === 'tools:alertHistory'));
   assert.match(first.text, /Bright Accessories/);
   assert.doesNotMatch(first.text, /Other Seller/);
   await f.tools.menu(other, other);
@@ -247,7 +248,8 @@ test('staff dashboard retains the layout without exposing owner settings', async
   f.store.set('sellerMembership:' + other, ['sellerShop:' + shopId]);
   await f.tools.menu(other, other);
   assert.match(f.replies.at(-1).text, /View-only access/);
-  assert.equal(f.replies.at(-1).buttons.flat().length, 6);
+  assert.equal(f.replies.at(-1).buttons.flat().length, 8);
+  assert.ok(!f.replies.at(-1).buttons.flat().some(b => b.callback_data === 'tools:alertHistory'));
   await f.tools.settings(other, other);
   assert.ok(!f.replies.at(-1).buttons.flat().some(b => /Staff access|Disconnect|WhatsApp|administration/.test(b.text)));
 });
@@ -306,3 +308,4 @@ test('WhatsApp wrong codes retain entry flow and missing codes request a number'
   await f.tools.handle(user,user,'123456');
   assert.equal(f.tools.flows.has(user),false);
 });
+

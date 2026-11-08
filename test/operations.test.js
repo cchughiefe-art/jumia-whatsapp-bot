@@ -65,13 +65,17 @@ test('online backup restores encrypted credentials and queued deliveries using t
   const { store,dir,key }=fixture(t);
   store.set('credential',{refresh_token:'secret-rotation'});store.audit({action:'connected'});
   store.queueNotification('a','shop', {text:'pending delivery'});
+  store.trackAlert('backup-alert','shop','200','Telegram','PRIVATE-ORDER');
   const path=await verifiedBackup(store,join(dir,'backups'));
   assert.ok(readFileSync(path).length>0);
   const result=spawnSync(process.execPath,['src/recovery.js','restore',path],{cwd:process.cwd(),env:{...process.env,DATA_KEY:key,RESTORE_PARENT:dir},encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);
   const restoredDir=result.stdout.trim().split('Verified restore directory: ')[1];
   const restored=new Store(restoredDir,key);
-  try { assert.equal(restored.get('credential').refresh_token,'secret-rotation');assert.equal(restored.dueNotifications().length,1);assert.equal(restored.verifyAudit(),true); } finally {restored.close();}
+  try { assert.equal(restored.get('credential').refresh_token,'secret-rotation');assert.equal(restored.dueNotifications().length,1);assert.equal(restored.verifyAudit(),true);
+    const receipt=restored.db.prepare('SELECT body FROM alert_deliveries WHERE id=?').get('backup-alert');
+    assert.ok(!receipt.body.includes('PRIVATE-ORDER'));assert.equal(JSON.parse(restored.unseal(receipt.body)).orderNumber,'PRIVATE-ORDER');
+  } finally {restored.close();}
 });
 test('backup retention only removes managed backup files and rejects corrupted audits', async t => {
   const {store,dir}=fixture(t), directory=join(dir,'backups');
@@ -167,11 +171,14 @@ test('account erasure removes live credentials and labels while preserving other
   store.set('sellerCredential:200:hash',{oauth:{refresh_token:'private'}});store.set('sellerCredential:300:hash',{oauth:{refresh_token:'other'}});
   store.set('sellerMembership:300',['sellerShop:shop-a','sellerShop:shop-b']);store.set('labelSheet:300',[{shopId:'shop-a',pdf:'private'}]);
   store.set('productDraft:200',{name:'private draft'});store.replyQueued({chat_id:'200',text:'private reply'});
+  store.trackAlert('private-history','shop-a','200','WhatsApp','PRIVATE-ORDER');
+  store.trackAlert('other-history','shop-b','300','Telegram','OTHER-ORDER');
   assert.equal(eraseSeller(store,'200'),1);
   assert.equal(store.get('sellerShop:shop-a'),undefined);assert.equal(store.get('sellerCredential:200:hash'),undefined);
   assert.equal(store.get('sellerShop:shop-b').staff['200'],undefined);assert.ok(store.get('sellerCredential:300:hash'));
   assert.deepEqual(store.get('sellerMembership:300'),['sellerShop:shop-b']);assert.deepEqual(store.get('labelSheet:300'),[]);
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM telegram_replies').get().n,0);assert.equal(store.verifyAudit(),true);
+  assert.deepEqual(store.db.prepare('SELECT id FROM alert_deliveries').all().map(row=>row.id),['other-history']);
 });
 
 test('off-host snapshots are encrypted and can be restored while corrupted envelopes fail closed',async t=>{
@@ -212,3 +219,4 @@ test('validated onboarding survives a restart and cancellation removes staged cr
   const restarted=createOnboarding(store);assert.match(restarted.choose('200',code,1),/Connection saved/);
   assert.equal(store.get('sellerShop:'+shop).owner,'200');restarted.cancel('200');assert.equal(store.get('onboarding:200'),undefined);
 });
+

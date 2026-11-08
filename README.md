@@ -98,3 +98,10 @@ See [production operations and acceptance](docs/OPERATIONS.md) for durable shop 
 ## Version 2 runtime
 
 The service now uses seller-isolated workers, durable Telegram intake/text replies, independent background services, a write-recovery ledger and permission-aware cached documents. See [v2 architecture, upgrade and acceptance](docs/REBUILD-V2.md). Deploy the updated root supervisor once; preserve the existing encryption key and database. Database schema 2 deliberately rejects unsafe older readers.
+
+
+### Order alert delivery history
+
+The seller dashboard includes Pending and Ready to Ship shortcuts, recent per-shop scan health, Telegram queue depth, and an owner-only **Alert delivery history** view with Refresh, pagination and Back navigation. History records new Telegram order alerts and connected-shop WhatsApp notifications from this release onward; it does not reconstruct older deliveries. Accepted means the messaging service accepted the request, not device delivery or a read receipt. Failed and cancelled alerts remain visible to the current authorized owner. Order numbers in history are encrypted with the existing data key. Accepted/cancelled history is retained for 30 days; account deletion removes that owner's live history. Existing queues, retry behavior, WhatsApp pairing and Jumia tokens are preserved.
+
+Discovery checks today's Pending and Ready to Ship queues separately from incremental and recovery date windows. Existing deduplication markers prevent another notice for the same order/channel. Newly tracked Telegram order alerts recheck current shop ownership before sending, as WhatsApp notifications already do. An outage or restart can still duplicate a message if the messaging service accepted it before the local acknowledgment was saved.

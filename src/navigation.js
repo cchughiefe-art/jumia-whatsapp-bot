@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 
 // Back re-renders a permitted navigation route. It never replays a write,
 // verification-code send, delete, packing confirmation, or feed submission.
-const toolReads = new Set(['home','settings','orderMenu','orders','pending','ready','shipped','delivered','failed','cancelled','returned','catalog','catalogList','product','catalogResume','search','staff','dropoff','schedule','labels','history','help','tickets','plans','admin','privacy','whatsapp','verify','feed']);
+const toolReads = new Set(['home','settings','orderMenu','orders','pending','ready','shipped','delivered','failed','cancelled','returned','catalog','catalogList','product','catalogResume','search','staff','dropoff','schedule','labels','history','alertHistory','help','tickets','plans','admin','privacy','whatsapp','verify','feed']);
 const sellerReads = new Set(['shops','open','orders','page','item','stockStatus']);
 const home = route => ['home:menu','tools:home','/start','/menu','/tools','/cancel'].includes(route);
 export function navigationRoute(action = '') {

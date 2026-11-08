@@ -50,6 +50,11 @@ export class Store {
       .exec(`CREATE TABLE IF NOT EXISTS telegram_jobs (id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL, created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS telegram_replies (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, available INTEGER NOT NULL, created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS write_operations (id TEXT PRIMARY KEY, body TEXT NOT NULL, state TEXT NOT NULL, created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS alert_deliveries (
+        id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, channel TEXT NOT NULL,
+        body TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL, updated INTEGER NOT NULL, code TEXT);
+      CREATE INDEX IF NOT EXISTS alert_deliveries_owner ON alert_deliveries(owner,updated DESC);
     `);
     // Migrate legacy notices transactionally; preserve the routing prefix without exposing the body.
     this.transaction(() => {
@@ -264,7 +269,8 @@ export class Store {
     return true;
   }
   queueNotification(id, tenant, payload, now = Date.now()) {
-    return (
+    return this.transaction(() => {
+    const added = (
       this.db
         .prepare(
           "INSERT OR IGNORE INTO notifications(id,tenant,payload,available,created) VALUES (?,?,?,?,?)",
@@ -272,6 +278,47 @@ export class Store {
         .run(id, tenant, this.seal(JSON.stringify(payload)), now, now)
         .changes === 1
     );
+    if (added && payload.owner) this.trackAlert('whatsapp:' + id, tenant, payload.owner, 'WhatsApp', payload.orderNumber, now);
+    return added;
+    });
+  }
+  trackAlert(id, tenant, owner, channel, orderNumber, now = Date.now()) {
+    this.db.prepare('INSERT OR IGNORE INTO alert_deliveries(id,tenant,owner,channel,body,state,created,updated) VALUES (?,?,?,?,?,?,?,?)')
+      .run(id, tenant, owner, channel, this.seal(JSON.stringify({ orderNumber: String(orderNumber || 'Order update').slice(0,80) })), 'pending', now, now);
+  }
+  updateAlert(id, state, code = null) {
+    this.db.prepare('UPDATE alert_deliveries SET state=?,updated=?,attempts=attempts+1,code=? WHERE id=?')
+      .run(state, Date.now(), code, id);
+  }
+  alertHistory(owner, limit = 20, offset = 0) {
+    const tenants = (this.get('sellerMembership:' + owner) || []).map(key => this.get(key)).filter(shop => shop?.owner === owner).map(shop => shop.id);
+    if (!tenants.length) return [];
+    return this.db.prepare('SELECT * FROM alert_deliveries WHERE owner=? AND tenant IN (' + tenants.map(() => '?').join(',') + ') ORDER BY updated DESC,id DESC LIMIT ? OFFSET ?')
+      .all(owner, ...tenants, limit, offset).flatMap(row => {
+        const shop = this.get('sellerShop:' + row.tenant);
+        if (shop?.owner !== owner || !(this.get('sellerMembership:' + owner) || []).includes('sellerShop:' + row.tenant)) return [];
+        try { return [{ ...row, ...JSON.parse(this.unseal(row.body)), shopName: shop.name }]; }
+        catch { return []; }
+      });
+  }
+  queueOrderReply(body, tenant, owner, orderNumber) {
+    return this.transaction(() => {
+      const id = this.replyQueued(body);
+      this.trackAlert('telegram:' + id, tenant, owner, 'Telegram', orderNumber);
+      return id;
+    });
+  }
+  orderReplyAuthorized(id, recipient) {
+    const alert = this.db.prepare('SELECT tenant,owner FROM alert_deliveries WHERE id=?').get('telegram:' + id);
+    if (!alert) return true; // Existing commands and pre-update replies keep their current routing.
+    return alert.owner === String(recipient) && this.get('sellerShop:' + alert.tenant)?.owner === alert.owner &&
+      (this.get('sellerMembership:' + alert.owner) || []).includes('sellerShop:' + alert.tenant);
+  }
+  cancelOrderReply(id) {
+    this.transaction(() => {
+      this.updateAlert('telegram:' + id, 'cancelled');
+      this.db.prepare('DELETE FROM telegram_replies WHERE id=?').run(id);
+    });
   }
   dueNotifications(now = Date.now(), limit = 20) {
     return this.db
@@ -288,6 +335,7 @@ export class Store {
               "UPDATE notifications SET state='dead',last_code='CORRUPT_PAYLOAD' WHERE id=?",
             )
             .run(row.id);
+          this.updateAlert('whatsapp:' + row.id, 'dead', 'CORRUPT_PAYLOAD');
           return [];
         }
       });
@@ -295,9 +343,10 @@ export class Store {
   completeNotification(id, state = "sent") {
     if (!["sent", "cancelled"].includes(state))
       throw Error("Invalid delivery state");
-    this.db
+    this.transaction(() => { this.db
       .prepare("UPDATE notifications SET state=? WHERE id=?")
       .run(state, id);
+    this.updateAlert('whatsapp:' + id, state); });
   }
   failNotification(id, code, now = Date.now()) {
     const row = this.db
@@ -305,6 +354,7 @@ export class Store {
       .get(id);
     if (!row) return;
     const attempts = row.attempts + 1;
+    this.transaction(() => {
     this.db
       .prepare(
         "UPDATE notifications SET attempts=?,state=?,available=?,last_code=? WHERE id=?",
@@ -316,6 +366,8 @@ export class Store {
         /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : "UnknownError",
         id,
       );
+    this.updateAlert('whatsapp:' + id, attempts >= 12 ? 'dead' : 'pending', /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : 'UnknownError');
+    });
   }
   operationalBacklog(now = Date.now()) {
     const notice = this.db
@@ -411,19 +463,24 @@ export class Store {
           this.db
             .prepare("UPDATE telegram_replies SET state='dead' WHERE id=?")
             .run(row.id);
+          this.updateAlert('telegram:' + row.id, 'dead', 'CORRUPT_PAYLOAD');
           return [];
         }
       });
   }
   replyDone(id) {
-    this.db.prepare("DELETE FROM telegram_replies WHERE id=?").run(id);
+    this.transaction(() => {
+      this.updateAlert('telegram:' + id, 'sent');
+      this.db.prepare("DELETE FROM telegram_replies WHERE id=?").run(id);
+    });
   }
   replyFailed(id, status) {
-    this.db
+    this.transaction(() => { this.db
       .prepare(
         "UPDATE telegram_replies SET attempts=attempts+1,available=?,state=CASE WHEN ?=403 THEN 'dead' ELSE state END WHERE id=?",
       )
       .run(Date.now() + 30000, status || 0, id);
+    this.updateAlert('telegram:' + id, status === 403 ? 'dead' : 'pending', Number.isInteger(status) ? 'HTTP_' + status : 'NetworkError'); });
   }
   beginWrite(event) {
     const id = randomBytes(16).toString("hex");
@@ -449,6 +506,7 @@ export class Store {
   }
   prune(now = Date.now()) {
     this.transaction(() => {
+      this.db.prepare("DELETE FROM alert_deliveries WHERE updated<? AND state IN ('sent','cancelled')").run(now - 30 * 86400000);
       this.db
         .prepare(
           "DELETE FROM notifications WHERE state IN ('sent','cancelled') AND created<?",
@@ -502,3 +560,4 @@ export class Store {
     this.db.close();
   }
 }
+

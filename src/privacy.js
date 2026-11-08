@@ -113,8 +113,11 @@ export function eraseSeller(store, user) {
         (event) => event.user !== user && !ownedIds.has(event.shopId),
       ),
     );
-    for (const id of ownedIds)
+    store.db.prepare('DELETE FROM alert_deliveries WHERE owner=?').run(user);
+    for (const id of ownedIds) {
       store.db.prepare("DELETE FROM notifications WHERE tenant=?").run(id);
+      store.db.prepare('DELETE FROM alert_deliveries WHERE tenant=?').run(id);
+    }
     for (const table of ["telegram_jobs", "telegram_replies"])
       store.db.prepare("DELETE FROM " + table + " WHERE tenant=?").run(user);
     for (const row of store.db
@@ -133,3 +136,4 @@ export function eraseSeller(store, user) {
     return ownedIds.size;
   });
 }
+

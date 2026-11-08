@@ -95,6 +95,7 @@ async function deliverTelegramReplies() {
     for(let pass=0;pass<20;pass++) {
       const due=store.pendingReplies();if(!due.length)break;
       await Promise.allSettled(due.map(row=>telegramReplyWorkers.submit(row.tenant,async()=>{
+        if (!store.orderReplyAuthorized(row.id, row.body.chat_id)) { store.cancelOrderReply(row.id); return; }
         try {await telegram('sendMessage',row.body);store.replyDone(row.id);operations.success('telegramDelivery');if(/^(New|Recovered) Jumia order/.test(row.body.text))console.log('Telegram order alert accepted');}
         catch(error){store.replyFailed(row.id,error.status);operations.fail('telegramDelivery',error);}
       })));
@@ -826,6 +827,7 @@ async function scanSellerAlerts() {
       const reconcile = discovery.recoveryVersion !== 3 || !discovery.reconciledAt || end - discovery.reconciledAt >= 300000;
       // The API's default today query is independent of incremental date cursors.
       const queries = [{ size: 25, sort: 'DESC', status: 'PENDING' },
+        { size: 25, sort: 'DESC', status: 'READY_TO_SHIP' },
         { size: 25, sort: 'ASC', updatedAfter: apiDate(start), updatedBefore: apiDate(end) }];
       if (reconcile) {
         // A recently created order can be indexed after the updated cursor advances.
@@ -867,14 +869,14 @@ async function scanSellerAlerts() {
               if (!store.get(telegramSeen)) {
                 const characters = Array.from(text);
                 for (let offset = 0; offset < characters.length; offset += 1800)
-                  store.replyQueued({ chat_id: shop.owner, text: characters.slice(offset, offset + 1800).join('') });
+                  store.queueOrderReply({ chat_id: shop.owner, text: characters.slice(offset, offset + 1800).join('') }, id, shop.owner, order.number || order.id);
                 store.set(telegramSeen, true);
                 diagnostic.telegramQueued++;
               }
               const currentDestination = store.get('sellerAlert:account:' + shop.owner)?.jid || store.get(key)?.jid ||
                 (shop.legacy && !store.get('legacyAlertsDisabled') ? c.ownerPhone + '@s.whatsapp.net' : undefined);
               if (jid && currentDestination === jid && !store.get(seen)) {
-                store.queueNotification(seen, id, { owner: shop.owner, jid, text, photos: [...photos.values()] });
+                store.queueNotification(seen, id, { owner: shop.owner, jid, text, orderNumber: order.number || order.id, photos: [...photos.values()] });
                 store.set(seen, true);
                 diagnostic.whatsappQueued++;
               }
@@ -1764,3 +1766,5 @@ async function shutdown(code = 0) {
 process.on('SIGINT', () => shutdown()); process.on('SIGTERM', () => shutdown());
 const telegramTask = telegramEnabled ? pollTelegram() : Promise.resolve();
 await wa.connect(); await tick();
+
+

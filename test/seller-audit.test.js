@@ -32,6 +32,72 @@ const user = '200';
 const other = '300';
 const owner = '100';
 
+test('Ready to Ship today fallback queues both channels and persists accepted history without duplicates',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});
+  h.setHandler(url=>{
+    if(url.pathname==='/orders')return Response.json({orders:url.searchParams.get('status')==='READY_TO_SHIP'&&!url.searchParams.has('updatedAfter')?[{id:orderId,number:'READY-FALLBACK',shopIds:[shopA]}]:[]});
+    if(url.pathname==='/orders/items')return Response.json({orderId,items:[item(shopA,{status:'READY_TO_SHIP'})]});
+    return Response.json({});
+  });
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  const history=h.app.store.alertHistory(user);
+  assert.equal(history.length,2);assert.ok(history.every(row=>row.state==='sent'&&row.orderNumber==='READY-FALLBACK'));
+  assert.deepEqual(history.map(row=>row.channel).sort(),['Telegram','WhatsApp']);
+  assert.equal(h.app.store.db.prepare('SELECT COUNT(*) n FROM telegram_replies').get().n,0);
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(h.app.store.alertHistory(user).length,2);
+  assert.equal(h.sent.filter(row=>row.text?.includes('READY-FALLBACK')).length,1);
+});
+
+test('delivery history survives Telegram retries and preserves independent WhatsApp delivery',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  const id=h.app.store.queueOrderReply({chat_id:user,text:'Order TEST'},shopA,user,'TEST');
+  h.app.store.queueNotification('history-wa',shopA,{owner:user,jid:'2348111111111@s.whatsapp.net',orderNumber:'TEST',text:'Order TEST'});
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});
+  h.failTelegram();await h.app.deliverTelegramReplies();await h.app.deliverSellerNotifications();
+  let history=h.app.store.alertHistory(user);
+  assert.equal(history.find(row=>row.channel==='Telegram').state,'pending');
+  assert.equal(history.find(row=>row.channel==='Telegram').code,'NetworkError');
+  assert.equal(history.find(row=>row.channel==='WhatsApp').state,'sent');
+  h.recoverTelegram();h.app.store.db.prepare('UPDATE telegram_replies SET available=0 WHERE id=?').run(id);
+  await h.app.deliverTelegramReplies();
+  history=h.app.store.alertHistory(user);
+  assert.equal(history.find(row=>row.channel==='Telegram').state,'sent');
+  assert.equal(history.find(row=>row.channel==='Telegram').code,null);
+  assert.equal(history.find(row=>row.channel==='Telegram').attempts,2);
+});
+
+test('queued Telegram order alerts are cancelled after ownership changes while ordinary replies still deliver',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  const id=h.app.store.queueOrderReply({chat_id:user,text:'PRIVATE OLD ORDER'},shopA,user,'OLD');
+  h.app.store.replyQueued({chat_id:user,text:'Ordinary reply'});
+  h.app.store.set('sellerShop:'+shopA,{...h.app.store.get('sellerShop:'+shopA),owner:other});
+  await h.app.deliverTelegramReplies();
+  assert.ok(!h.replies.some(row=>row.body?.text==='PRIVATE OLD ORDER'));
+  assert.ok(h.replies.some(row=>row.body?.text==='Ordinary reply'));
+  assert.equal(h.app.store.db.prepare('SELECT state FROM alert_deliveries WHERE id=?').get('telegram:'+id).state,'cancelled');
+});
+
+test('dashboard alert history is owner scoped, hides changed ownership and supports Back navigation',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.connect(shopB,'Private Shop',other);
+  h.app.store.trackAlert('a',shopA,user,'Telegram','OWN-ORDER');
+  h.app.store.trackAlert('b',shopB,other,'WhatsApp','PRIVATE-ORDER');
+  h.app.store.set('sellerOrderScan:'+shopA,{lastSuccess:Date.now(),failures:0});
+  await h.app.sellerTools.menu(user,user);
+  assert.match(h.replies.at(-1).body.text,/1\/1 shops checked recently/);
+  assert.ok(h.replies.at(-1).body.reply_markup.inline_keyboard.flat().some(b=>b.callback_data==='tools:alertHistory'));
+  await h.dispatch([{action:'tools:alertHistory'}]);
+  assert.match(h.replies.at(-1).body.text,/OWN-ORDER/);assert.doesNotMatch(h.replies.at(-1).body.text,/PRIVATE-ORDER/);
+  assert.ok(h.replies.at(-1).body.reply_markup.inline_keyboard.flat().some(b=>b.text==='⬅️ Back'));
+  h.app.store.set('sellerShop:'+shopA,{...h.app.store.get('sellerShop:'+shopA),owner:other,staff:{[user]:'viewer'}});
+  assert.equal(h.app.store.alertHistory(user).length,0);
+  await h.app.sellerTools.alertHistory(user,user);
+  assert.match(h.replies.at(-1).body.text,/Only shop owners/);
+  await h.app.sellerTools.menu(user,user);
+  assert.ok(!h.replies.at(-1).body.reply_markup.inline_keyboard.flat().some(b=>b.callback_data==='tools:alertHistory'));
+});
+
 test('Telegram Back returns through pending orders to Orders and Dashboard without Jumia writes',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');
   h.setHandler(url=>Response.json({orders:[]}));
@@ -696,7 +762,7 @@ test('order discovery recovers a two-week outage using the persisted cursor',asy
   const h=harness(t);h.connect(shopA,'Shop A');const cursor=Date.now()-14*86400000;
   h.app.store.set('sellerAlertShops',[shopA]);h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net',cursor});
   let oldWindowChecked=false;
-  h.setHandler(url=>{if(url.pathname==='/shops')return Response.json({shops:[]});if(url.searchParams.has('updatedAfter')){assert.ok(Date.parse(url.searchParams.get('updatedAfter').replace(' ','T')+'+01:00')<Date.now()-13*86400000);assert.equal(url.searchParams.has('createdAfter'),false);oldWindowChecked=true;}else assert.ok(url.searchParams.has('createdAfter')||url.searchParams.get('status')==='PENDING');return Response.json({orders:[]});});
+  h.setHandler(url=>{if(url.pathname==='/shops')return Response.json({shops:[]});if(url.searchParams.has('updatedAfter')){assert.ok(Date.parse(url.searchParams.get('updatedAfter').replace(' ','T')+'+01:00')<Date.now()-13*86400000);assert.equal(url.searchParams.has('createdAfter'),false);oldWindowChecked=true;}else assert.ok(url.searchParams.has('createdAfter')||['PENDING','READY_TO_SHIP'].includes(url.searchParams.get('status')));return Response.json({orders:[]});});
   await h.app.scanSellerAlerts();assert.ok(h.app.store.get('sellerAlert:'+shopA).cursor>cursor);assert.ok(oldWindowChecked);
 });
 
@@ -975,3 +1041,4 @@ test('older order history and refresh preserve the status and date window with n
   assert.equal(queries[2].get('updatedAfter'),queries[1].get('updatedAfter'));
   assert.equal(queries[2].get('status'),'CANCELED');
 });
+

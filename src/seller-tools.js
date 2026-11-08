@@ -103,10 +103,34 @@ export class SellerTools {
     const name = shops.length === 1 ? shops[0].name : shops.length + ' connected shops';
     const role = owned.length === shops.length ? 'Shop owner' : owned.length ? 'Owner and staff access' : shops.every(shop => shop.staff?.[user] === 'viewer') ? 'View-only access' : 'Packing staff access';
     const alerts = owned.length ? '\nWhatsApp alerts: ' + ((this.store.get('sellerAlert:account:' + user)?.jid || (user === this.owner && this.config.ownerPhone)) ? (this.wa?.online ? 'Connected' : 'Connection needs attention') : 'Not linked yet') : '';
-    return this.reply(chat, '🏪 Seller Dashboard\n' + name + '\n' + role + alerts + '\n\nWhat would you like to do?', [
+    const recent = owned.filter(shop => {
+      const scan = this.store.get('sellerOrderScan:' + shop.id);
+      return scan?.lastSuccess > Date.now() - Math.max((this.config.pollSeconds || 30) * 4000,180000) && !scan.failures;
+    }).length;
+    const checks = owned.length ? '\nOrder checks: ' + recent + '/' + owned.length + ' shops checked recently' + (recent < owned.length ? ' · needs attention' : '') : '';
+    const telegram = owned.length ? '\nTelegram alerts: ' + this.store.db.prepare("SELECT COUNT(*) count FROM telegram_replies WHERE tenant=? AND state='pending'").get(user).count + ' messages waiting' : '';
+    return this.reply(chat, '🏪 Seller Dashboard\n' + name + '\n' + role + checks + telegram + alerts + '\n\nWhat would you like to do?', [
+      [...row('⏳ Pending', 'pending'), ...row('🚚 Ready to ship', 'ready')],
       [...row('📦 Orders', 'orderMenu'), ...row('🛍 Products', 'catalog')],
       [...row('🖨 Shipping labels', 'labels'), ...row('📋 Activity', 'history')],
+      ...(owned.length ? [row('🔔 Alert delivery history', 'alertHistory')] : []),
       [...row('⚙️ Settings', 'settings'), ...row('💬 Help', 'help')]
+    ]);
+  }
+  async alertHistory(user, chat, offset = 0) {
+    const owns = (await this.shops(user)).some(shop => shop.owner === user);
+    if (!owns) return this.reply(chat, 'Only shop owners can view alert delivery history.', [home]);
+    const rows = this.store.alertHistory(user, 11, offset);
+    const labels = { pending:'Queued · retrying automatically', sent:'Accepted by service', dead:'Failed · needs attention', cancelled:'Cancelled · destination/access changed' };
+    const text = rows.slice(0,10).map(entry => entry.shopName + ' · ' + entry.orderNumber + '\n' + entry.channel + ': ' + (labels[entry.state] || entry.state) +
+      '\n' + new Date(entry.updated).toLocaleString('en-GB', {timeZone:'Africa/Lagos'}) + ' WAT' +
+      (entry.code ? '\nLast issue: ' + entry.code : '')).join('\n\n');
+    return this.reply(chat, '🔔 Alert delivery history\n\n' + (text || 'No tracked order alerts on this page.') +
+      '\n\nTracking starts with this update. Accepted means Telegram/WhatsApp accepted the message; it does not confirm delivery to your device or that you read it.', [
+      row('Refresh', 'alertHistory:' + offset),
+      ...(offset ? [row('Previous', 'alertHistory:' + Math.max(0,offset-10))] : []),
+      ...(rows.length > 10 ? [row('Next', 'alertHistory:' + (offset+10))] : []),
+      row('Connection status', 'health'), home
     ]);
   }
   async settings(user, chat) {
@@ -473,6 +497,7 @@ export class SellerTools {
       const [, operation, key] = action.split(':');
       if (operation === 'home') await this.menu(user, chat);
       else if (operation === 'settings') await this.settings(user, chat);
+      else if (operation === 'alertHistory') await this.alertHistory(user, chat, /^\d{1,5}$/.test(key || '') ? Number(key) : 0);
       else if (operation === 'privacy') {
         await this.reply(chat,'Privacy and live-data deletion\nDisconnect removes a shop connection. Delete account also removes your live bot drafts, cached labels, alerts and memberships. It does not delete Jumia listings or orders. Security audit records are retained for 180 days; backup snapshots expire separately after 14 automatic snapshots. Previously sent Telegram/WhatsApp messages cannot be recalled by this deletion.',[...(user!==this.owner?[this.choice(user,'eraseAccount',{},'Delete my live bot account')]:[]),home]);
       } else if (operation === 'eraseAccount') {
@@ -658,3 +683,4 @@ export class SellerTools {
     }
   }
 }
+
