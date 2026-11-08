@@ -1,7 +1,7 @@
 import { BulkFulfillment } from '../src/bulk-fulfillment.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Navigation } from '../src/navigation.js';
-import { orderMightBelong, verifiedOrder } from '../src/orders.js';
+import { orderMightBelong, verifiedOrder, orderQueuePages } from '../src/orders.js';
 import { uploadSnapshot } from '../src/backup-transport.js';
 import { TenantExecutor, Supervisor } from '../src/runtime.js';
 import { shipmentStatuses, observeShipment, shipmentDetails } from '../src/shipments.js';
@@ -199,7 +199,7 @@ function harness(t, realLimiter = false) {
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
   }
   context = vm.createContext({
-    BulkFulfillment, AsyncLocalStorage, Navigation, orderMightBelong, verifiedOrder, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
+    BulkFulfillment, AsyncLocalStorage, Navigation, orderMightBelong, verifiedOrder, orderQueuePages, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
     resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
     fetch: fetcher, delay: async () => {}, WhatsApp: WA,
     console: { error: (...args) => logs.push(args), log: () => {} },
@@ -708,7 +708,7 @@ test('shipping queues use the updated-date window and paginate with user-bound l
   const orders=Array.from({length:12},(_,i)=>({id:'aaaaaaa'+i.toString(16)+'-1111-1111-1111-111111111111',shopId:shopA,number:String(i),status:'SHIPPED'}));
   h.setHandler(url=>{
     assert.equal(url.searchParams.get('status'),'SHIPPED');
-    assert.ok(url.searchParams.get('updatedAfter'));assert.equal(url.searchParams.has('createdAfter'),false);
+    assert.ok(!(url.searchParams.has('updatedAfter')&&url.searchParams.has('createdAfter')));
     return Response.json({orders});
   });
   await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':SHIPPED');
@@ -1038,7 +1038,7 @@ test('default order view combines all active statuses and exposes delivered fail
   const orders=statuses.map((status,i)=>({id:'aaaaaaa'+i+'-1111-1111-1111-111111111111',number:'ACTIVE-'+i,shopId:shopA,status}));
   h.setHandler(url=>{
     if(url.pathname==='/orders'){
-      assert.equal(url.searchParams.get('status'),'PENDING,READY_TO_SHIP,SHIPPED');
+      assert.ok(['PENDING','READY_TO_SHIP','SHIPPED','PENDING,READY_TO_SHIP,SHIPPED'].includes(url.searchParams.get('status')));
       return Response.json({orders});
     }
     const order=orders.find(o=>o.id===url.searchParams.get('orderId'));
@@ -1055,10 +1055,32 @@ test('default order view combines all active statuses and exposes delivered fail
   assert.ok(buttons.every(b=>Buffer.byteLength(b.callback_data)<=64));
 });
 
+test('an order found by alert reconciliation also appears in Pending, Active and bulk selection when dated searches miss it',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});
+  h.setHandler(url=>{
+    if(url.pathname==='/shops')return Response.json({shops:[]});
+    if(url.pathname==='/orders')return Response.json({orders:url.searchParams.get('status')==='PENDING'&&!url.searchParams.has('updatedAfter')&&!url.searchParams.has('createdAfter')?[{id:orderId,number:'1735528726',shopIds:[shopA]}]:[]});
+    return Response.json({orderId,items:[item()]});
+  });
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(h.sent.filter(row=>row.text?.includes('1735528726')).length,1);
+  for(const filter of ['PENDING','ACTIVE']){
+    await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':'+filter);
+    const body=h.replies.at(-1).body;
+    assert.ok(body.reply_markup.inline_keyboard.flat().some(b=>b.text.includes('1735528726')),filter+' must include the alerted order');
+    assert.doesNotMatch(body.text,/No matching orders/);
+  }
+  await h.dispatch([{action:'bulk:start:'+shopA}]);
+  assert.match(h.replies.at(-1).body.text,/1 of 1 orders selected/);
+  assert.equal(h.calls.filter(row=>row.options.method&&row.options.method!=='GET').length,0,'selecting is read-only');
+});
+
 test('older order history and refresh preserve the status and date window with no bulk scope mismatch',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');const queries=[];
   h.setHandler(url=>{queries.push(url.searchParams);return Response.json({orders:[]});});
   await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':CANCELED');
+  const initial=queries.find(q=>q.has('updatedAfter'));queries.length=0;
   let body=h.replies.at(-1).body;
   const older=body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Older orders').callback_data;
   await h.app.sellerDashboard(other,other,older);
@@ -1066,13 +1088,70 @@ test('older order history and refresh preserve the status and date window with n
   await h.app.sellerDashboard(user,user,older);
   body=h.replies.at(-1).body;
   assert.match(body.text,/Cancelled/);assert.ok(body.reply_markup.inline_keyboard.flat().some(b=>b.text==='Newer orders'));
-  assert.equal(queries[1].get('status'),'CANCELED');
+  assert.equal(queries.length,1,'historical page must not include current or created-date searches');
+  assert.equal(queries[0].get('status'),'CANCELED');
   const parse=value=>Date.parse(value.replace(' ','T')+'+01:00');
-  assert.equal(parse(queries[1].get('updatedBefore')),parse(queries[0].get('updatedAfter'))-1000);
+  assert.equal(parse(queries[0].get('updatedBefore')),parse(initial.get('updatedAfter'))-1000);
   const refresh=body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Refresh orders').callback_data;
   await h.app.sellerDashboard(user,user,refresh);
-  assert.equal(queries[2].get('updatedBefore'),queries[1].get('updatedBefore'));
-  assert.equal(queries[2].get('updatedAfter'),queries[1].get('updatedAfter'));
-  assert.equal(queries[2].get('status'),'CANCELED');
+  assert.equal(queries[1].get('updatedBefore'),queries[0].get('updatedBefore'));
+  assert.equal(queries[1].get('updatedAfter'),queries[0].get('updatedAfter'));
+  assert.equal(queries[1].get('status'),'CANCELED');
+});
+
+test('current queues reconcile created-only orders, deduplicate searches and reject wrong shops or current statuses',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  for(const status of ['PENDING','READY_TO_SHIP','SHIPPED']){
+    const rows=[
+      {id:orderId,number:'CREATED-'+status,shopIds:[shopA]},
+      {id:randomUUID(),number:'FOREIGN',shopIds:[shopB]},
+      {id:randomUUID(),number:'STALE',shopIds:[shopA]}
+    ];
+    h.setHandler(url=>{
+      if(url.pathname==='/orders')return Response.json({orders:url.searchParams.has('createdAfter')?rows:[]});
+      const id=url.searchParams.get('orderId');
+      return Response.json({orderId:id,items:[item(shopA,{status:id===orderId?status:'DELIVERED'})]});
+    });
+    for(const filter of [status,'ACTIVE']){
+      await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':'+filter);
+      const buttons=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().filter(b=>b.callback_data.startsWith('seller:item:'));
+      assert.equal(buttons.length,1);assert.match(buttons[0].text,/CREATED-/);
+    }
+  }
+});
+
+test('current order pages retain reconciliation after time passes and show duplicate-free API pagination',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  const rows=Array.from({length:12},(_,i)=>({id:randomUUID(),number:'PAGE-'+i,shopId:shopA,status:'PENDING'}));
+  h.setHandler(url=>{
+    if(url.searchParams.has('createdAfter')||url.searchParams.has('updatedAfter'))return Response.json({orders:[]});
+    return url.searchParams.has('token')?Response.json({orders:[rows[5],...rows.slice(6)]}):Response.json({orders:rows.slice(0,6),nextToken:'second-page'});
+  });
+  await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':PENDING');
+  const first=h.replies.at(-1).body.reply_markup.inline_keyboard.flat();
+  const next=first.find(b=>b.text==='Next page').callback_data;
+  assert.equal(first.filter(b=>b.callback_data.startsWith('seller:item:')).length,10);
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  await h.app.sellerDashboard(user,user,next);
+  const second=h.replies.at(-1).body;
+  assert.match(second.text,/Current queue/);
+  assert.deepEqual(second.reply_markup.inline_keyboard.flat().filter(b=>b.callback_data.startsWith('seller:item:')).map(b=>b.text),['Order PAGE-10 · Pending','Order PAGE-11 · Pending']);
+});
+
+test('failed order searches show partial results or an unavailable state instead of a false empty queue',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');let allFail=false;
+  h.setHandler(url=>{
+    if(url.pathname==='/orders')return allFail||url.searchParams.has('updatedAfter')?Response.json({}, {status:403}):Response.json({orders:[{id:orderId,number:'RECOVERED',shopId:shopA,status:'PENDING'}]});
+    return Response.json({orderId,items:[item()]});
+  });
+  await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':PENDING');
+  let body=h.replies.at(-1).body;
+  assert.match(body.text,/may be incomplete/);assert.ok(body.reply_markup.inline_keyboard.flat().some(b=>b.text.includes('RECOVERED')));
+  assert.ok(!body.reply_markup.inline_keyboard.flat().some(b=>b.callback_data.startsWith('bulk:start:')));
+  await h.dispatch([{action:'bulk:start:'+shopA}]);
+  assert.ok(!h.replies.at(-1).body.text.includes('orders selected'),'incomplete bulk scan must not stage a batch');
+  assert.equal(h.calls.filter(row=>row.options.method&&row.options.method!=='GET').length,0);
+  allFail=true;await h.app.sellerDashboard(user,user,'seller:orders:'+shopA+':PENDING');body=h.replies.at(-1).body;
+  assert.match(body.text,/could not be fully checked/);assert.doesNotMatch(body.text,/No matching orders/);
 });
 

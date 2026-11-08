@@ -28,3 +28,11 @@ Sources are linked in the README. The public docs do not establish a supported o
 A read-only comparison against Vendor Center found a pending order created at `2026-11-08T06:29:27Z` absent when the upper filter was `2026-11-08 07:18:50`, despite the server clock being `07:18:50Z`. That exact-time query returned four orders; a full-calendar-day query returned five, including the pending item. The default today/PENDING query also returned the missing item. Vendor Center displayed the creation time as 07:29 Lagos time.
 
 The order adapter now converts internal UTC `apiDate` values to `Africa/Lagos` at the transport boundary for NG. Database cursors remain UTC epoch values, and date-only filters keep their calendar-day meaning. Both created and updated filter pairs are converted, including midnight rollover. Other countries retain UTC unless the operator explicitly sets `JUMIA_ORDER_TIMEZONE`; their filter-zone behavior has not been live verified here. Every seller scan also checks the documented default today/PENDING query independently of the cursor. This patch resets the recovery revision so existing deployments reconcile immediately.
+
+### Queue reconciliation
+
+Current Telegram order lists and bulk-pending selection use a shared read path: separate current-day queries for the selected statuses, a seven-day created-date recovery query, and the 89-day updated-date query. Results are deduplicated and checked against the selected shop and current item statuses before display or selection. Older-history pages use only their selected updated-date window. Page links retain whether they represent the current queue, so moving to page two after a delay does not silently disable recovery queries.
+
+The dashboard preserves results from successful searches while explicitly marking a failed search as incomplete; an entirely failed lookup never claims the queue is empty. Bulk selection requires every search to succeed before staging a batch, and continues to require item checks and explicit confirmation before writes. Regression coverage reproduces order 1735528726 appearing in alerts but disappearing from the old dated-only list, plus created-only recovery, duplicate API pages, foreign shops, stale status, history windows and API failures.
+
+

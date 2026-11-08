@@ -1,3 +1,24 @@
+import { apiDate } from './jumia.js';
+
+// GOP's current-day queue and its date indexes can disagree. Use the same
+// independent reconciliation reads for the list and bulk selection. Historical
+// pages keep their exact updated-date window; never mix today's orders into them.
+export async function* orderQueuePages(api, { status, size = 25, sort = 'DESC', start, end, current = true }, onFailure) {
+  const queries = current ? [
+    ...(status ? status.split(',') : [undefined]).map(value => ({ status: value, size, sort })),
+    { status, size, sort, createdAfter: apiDate(Math.max(start, end - 7 * 86400000)), createdBefore: apiDate(end) }
+  ] : [];
+  queries.push({ status, size, sort, updatedAfter: apiDate(start), updatedBefore: apiDate(end) });
+  for (const query of queries) {
+    try {
+      yield* api.orders(query);
+    } catch (error) {
+      if (!onFailure) throw error;
+      onFailure(error);
+    }
+  }
+}
+
 const normalized = (value) =>
   typeof value === "string"
     ? value.toUpperCase().replaceAll("-", "_")
@@ -46,3 +67,4 @@ export async function verifiedOrder(api, order, shopId, status) {
     itemStatuses: states,
   };
 }
+

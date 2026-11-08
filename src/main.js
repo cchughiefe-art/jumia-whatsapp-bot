@@ -1,7 +1,7 @@
 import { BulkFulfillment } from './bulk-fulfillment.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Navigation } from './navigation.js';
-import { orderMightBelong, verifiedOrder } from './orders.js';
+import { orderMightBelong, verifiedOrder, orderQueuePages } from './orders.js';
 import { uploadSnapshot } from './backup-transport.js';
 import { TenantExecutor, Supervisor } from './runtime.js';
 import { shipmentStatuses, observeShipment, shipmentDetails } from './shipments.js';
@@ -1153,10 +1153,15 @@ async function sellerDashboard(user, chat, action, args = []) {
   const offset = pageSelection?.offset || 0;
   const windowEnd = Math.min(pageSelection?.end || end, end);
   const windowStart = windowEnd - 89 * 86400000;
-  const dates = {updatedAfter:apiDate(windowStart),updatedBefore:apiDate(windowEnd)};
-  for await (const page of sellerApi.orders({ size: 25, sort: 'DESC', status, ...dates })) {
+  const currentWindow = pageSelection?.current ?? !pageSelection?.end;
+  let incomplete = false;
+  for await (const page of orderQueuePages(sellerApi, { status, start: windowStart, end: windowEnd, current: currentWindow }, error => {
+    incomplete = true;
+    operations.fail('sellerOrderList', error);
+    console.error('Order list query deferred', failureCode(error));
+  })) {
     for (const order of page) {
-      if (!orderIdPattern.test(order.id)) continue;
+      if (!orderIdPattern.test(order.id) || orders.some(saved=>saved.id===order.id)) continue;
       const verified=await verifiedOrder(sellerApi,order,shop.id,status);
       if(verified&&!orders.some(saved=>saved.id===verified.id))orders.push(verified);
     }
@@ -1175,12 +1180,12 @@ async function sellerDashboard(user, chat, action, args = []) {
   const pagination = [];
   for (const [label, next] of [['Previous page',offset-10],['Next page',offset+10]]) {
     if (next < 0 || (next > offset && orders.length <= next)) continue;
-    const token = randomUUID(); sellerOrderPages.set(token,{user,shopId:shop.id,filter,offset:next,end:windowEnd,expires:end+300000});
+    const token = randomUUID(); sellerOrderPages.set(token,{user,shopId:shop.id,filter,offset:next,end:windowEnd,current:currentWindow,expires:end+300000});
     pagination.push(...orderButton(label,'seller:page:'+token));
   }
   const history = [];
   for (const [label, target] of [['Older orders', windowStart - 1000], ...(windowEnd < end - 1000 ? [['Newer orders', Math.min(end, windowEnd + 89 * 86400000 + 1000)]] : [])]) {
-    const token = randomUUID(); sellerOrderPages.set(token,{user,shopId:shop.id,filter,offset:0,end:target,expires:end+300000});
+    const token = randomUUID(); sellerOrderPages.set(token,{user,shopId:shop.id,filter,offset:0,end:target,current:target>=end-1000,expires:end+300000});
     history.push(...orderButton(label,'seller:page:'+token));
   }
   for (const [token,link] of sellerOrderPages) if(link.expires<=end)sellerOrderPages.delete(token);
@@ -1192,11 +1197,12 @@ async function sellerDashboard(user, chat, action, args = []) {
     [filterButton('All active','ACTIVE'),filterButton('All statuses','ALL'),filterButton('Returned','RETURNED')]
   ];
   const dateLabel = value => new Date(value).toLocaleDateString('en-GB',{timeZone:c.orderTimeZone || (c.country==='NG'?'Africa/Lagos':'UTC')});
-  const refresh = randomUUID();sellerOrderPages.set(refresh,{user,shopId:shop.id,filter,offset:0,...(windowEnd < end-1000?{end:windowEnd}:{}),expires:end+300000});
+  const refresh = randomUUID();sellerOrderPages.set(refresh,{user,shopId:shop.id,filter,offset:0,...(!currentWindow?{end:windowEnd,current:false}:{}),expires:end+300000});
   return telegramReply(chat, shop.name + '\n' + (filter==='ACTIVE'?'Active orders · Pending, Ready to Ship and Shipped':filter==='ALL'?'All order statuses':shipmentStatuses[filter]) +
-    '\nUpdated during ' + dateLabel(windowStart) + ' – ' + dateLabel(windowEnd) + ' · 89 days\nPage ' + (offset/10+1) +
-    '\n\n' + (buttons.length ? 'Tap an order for items, tracking and status. Use Next page for more orders or Older orders for earlier history.' : 'No matching orders in this period. Choose Older orders or another status.'),
-    [...filters, ...(status==='PENDING'&&orders.length&&role!=='viewer'&&windowEnd>=end-1000?[orderButton('✅ Select all pending · Bulk fulfilment','bulk:start:'+shop.id)]:[]),
+    '\n' + (currentWindow ? 'Current queue + recent orders + updates during ' : 'Updated during ') + dateLabel(windowStart) + ' – ' + dateLabel(windowEnd) + ' · 89 days\nPage ' + (offset/10+1) +
+    '\n\n' + (buttons.length ? 'Tap an order for items, tracking and status. Use Next page for more orders or Older orders for earlier history.' : incomplete ? 'The order list could not be fully checked. Refresh orders to retry.' : 'No matching orders in the checked queues. Choose Older orders or another status.') +
+    (incomplete && buttons.length ? '\n\nSome Jumia searches failed. This list may be incomplete; refresh to retry.' : ''),
+    [...filters, ...(status==='PENDING'&&orders.length&&role!=='viewer'&&currentWindow&&!incomplete?[orderButton('✅ Select all pending · Bulk fulfilment','bulk:start:'+shop.id)]:[]),
       ...buttons, ...(pagination.length ? [pagination] : []), history, orderButton('Refresh orders','seller:page:'+refresh), orderButton('Order sections','tools:orderMenu'), ...back]);
 }
 

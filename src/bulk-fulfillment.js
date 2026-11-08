@@ -1,7 +1,6 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
-import { apiDate } from "./jumia.js";
-import { orderMightBelong } from "./orders.js";
+import { orderMightBelong, orderQueuePages } from "./orders.js";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const button = (text, data) => [{ text, callback_data: "bulk:" + data }];
 const home = [{ text: "🏠 Dashboard", callback_data: "home:menu" }];
@@ -52,12 +51,12 @@ export class BulkFulfillment {
       api = this.getApi(shop, user),
       end = Date.now(),
       orders = [];
-    for await (const page of api.orders({
+    for await (const page of orderQueuePages(api, {
       status: "PENDING",
       size: 50,
       sort: "ASC",
-      updatedAfter: apiDate(end - 89 * 86400000),
-      updatedBefore: apiDate(end),
+      start: end - 89 * 86400000,
+      end,
     })) {
       for (const order of page) {
         if (
@@ -537,3 +536,4 @@ export class BulkFulfillment {
     throw Error("Unknown bulk action.");
   }
 }
+
