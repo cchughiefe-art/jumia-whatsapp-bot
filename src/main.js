@@ -767,38 +767,51 @@ async function scanSellerAlerts() {
     }
     store.set('sellerAlertShops', [...active]);
   }
-  const allShops=store.get('sellerAlertShops')||[];
+  await sellerTools.shops(telegramOwner);
+  // Discovery is required for every connected shop, even without WhatsApp setup.
+  const allShops=store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%'").all()
+    .map(row=>store.get(row.k)).filter(shop=>shop?.owner && (store.get('sellerMembership:'+shop.owner)||[]).includes('sellerShop:'+shop.id)).map(shop=>shop.id);
   const startIndex=allShops.length?(store.get('sellerAlertScanOffset')||0)%allShops.length:0;
   const ids=[...allShops.slice(startIndex),...allShops.slice(0,startIndex)].slice(0,20);
   const scanResults=await Promise.allSettled(ids.map(id=>sellerBackgroundWorkers.submit(store.get('sellerShop:'+id)?.owner||id,async()=>{
     const shop = store.get('sellerShop:' + id);
     const key = 'sellerAlert:' + id;
-    const setting = store.get(key);
-    if (!shop || !setting?.jid) return;
+    const account = store.get('sellerAlert:account:' + shop?.owner);
+    const setting = store.get(key) || {};
+    const jid = account?.jid || setting.jid || (shop?.legacy && !store.get('legacyAlertsDisabled') ? c.ownerPhone + '@s.whatsapp.net' : undefined);
+    if (!shop) return;
+    if (jid && setting.jid !== jid) store.set(key, { ...setting, jid });
+    const discoveryKey = 'sellerOrderDiscovery:' + id;
+    const discovery = store.get(discoveryKey) || {};
     try {
       const client = sellerShopApi(shop);
       const end = Date.now();
       let failed = false;
-      const gap = end - setting.cursor;
+      const gap = discovery.cursor ? end - discovery.cursor : 0;
       if (gap > 89 * 86400000 && !setting.gapWarned) {
         await telegramReply(shop.owner, shop.name + ': order discovery has a gap older than Jumia’s 89-day recovery window. Reconcile older orders in Vendor Center.');
         store.set(key, { ...setting, gapWarned: true });
       }
-      const start = Math.max(setting.cursor - 120000, end - 89 * 86400000);
-      for await (const page of client.orders({ size: 25, sort: 'ASC', createdAfter: apiDate(start), createdBefore: apiDate(end) })) {
+      const start = Math.max((discovery.cursor || end - 89 * 86400000) - 120000, end - 89 * 86400000);
+      const reconcile = !discovery.reconciledAt || end - discovery.reconciledAt >= 300000;
+      const queries = [{ size: 25, sort: 'ASC', updatedAfter: apiDate(start), updatedBefore: apiDate(end) }];
+      if (reconcile && discovery.cursor) queries.push({ size: 25, sort: 'ASC', status: 'PENDING', updatedAfter: apiDate(end - 89 * 86400000), updatedBefore: apiDate(end) });
+      for (const query of queries) for await (const page of client.orders(query)) {
         for (const order of page) {
           try {
             if (!orderMightBelong(order,id) || !orderIdPattern.test(order.id)) continue;
             const seen = 'sellerAlertSent:' + id + ':' + order.id;
-            if (store.get(seen)) continue;
-            const created = Date.parse(order.createdAt);
-            if (!Number.isFinite(created) || created < (setting.enabledAt || setting.cursor)) continue;
+            const telegramSeen = 'sellerOrderTelegram:' + id + ':' + order.id;
+            if (store.get(telegramSeen) && (!jid || store.get(seen))) continue;
             const { items } = await client.items(order.id);
             if (!Array.isArray(items) || !items.length || items.some(item => item.shopId?.toLowerCase() !== id)) {
               throw new Error('Order items not ready or shop mismatch');
             }
-            const latest = store.get(key);
-            if (latest?.jid !== setting.jid || latest.cursor !== setting.cursor) break;
+            const currentShop = store.get('sellerShop:' + id);
+            if (currentShop?.owner !== shop.owner) throw Error('Shop ownership changed during discovery');
+            const pending = items.some(item => item.status === 'PENDING');
+            const created = Date.parse(order.createdAt);
+            if (!pending && (!Number.isFinite(created) || created < (setting.enabledAt || discovery.startedAt || end))) continue;
             const lines = items.map(item => [item.product?.name || 'Unnamed item', item.product?.variation,
               item.product?.sellerSku, item.quantity == null ? null : 'Qty ' + item.quantity,
               itemMoney(item)].filter(Boolean).join(' · '));
@@ -809,8 +822,16 @@ async function scanSellerAlerts() {
               if (photo) photos.set(item.product?.sellerSku || photo, { photo, caption: [shop.name, item.product?.name, item.product?.sellerSku].filter(Boolean).join(' · ').slice(0, 500) });
             }
             store.transaction(() => {
-              store.queueNotification(seen, id, { owner: shop.owner, jid: setting.jid, text, photos: [...photos.values()] });
-              store.set(seen, true);
+              if (!store.get(telegramSeen)) {
+                store.replyQueued({ chat_id: shop.owner, text });
+                store.set(telegramSeen, true);
+              }
+              const currentDestination = store.get('sellerAlert:account:' + shop.owner)?.jid || store.get(key)?.jid ||
+                (shop.legacy && !store.get('legacyAlertsDisabled') ? c.ownerPhone + '@s.whatsapp.net' : undefined);
+              if (jid && currentDestination === jid && !store.get(seen)) {
+                store.queueNotification(seen, id, { owner: shop.owner, jid, text, photos: [...photos.values()] });
+                store.set(seen, true);
+              }
             });
           } catch (error) {
             failed = true; scanFailed = true; operations.fail('sellerOrderScan', error);
@@ -819,8 +840,9 @@ async function scanSellerAlerts() {
         }
       }
       const latest = store.get(key);
-      if (!failed && latest?.jid === setting.jid && latest.cursor === setting.cursor) {
-        store.set(key, { ...latest, cursor: end, enabledAt: setting.enabledAt || setting.cursor });
+      if (!failed) {
+        store.set(discoveryKey, { cursor: end, startedAt: discovery.startedAt || end, reconciledAt: reconcile ? end : discovery.reconciledAt });
+        if (latest?.jid === jid) store.set(key, { ...latest, cursor: end, enabledAt: setting.enabledAt || setting.cursor || end });
       }
     } catch (error) { scanFailed = true; operations.fail('sellerOrderScan', error); console.error('Connected seller order alert scan deferred', failureCode(error)); }
   })));
@@ -1429,6 +1451,10 @@ async function sendWhatsAppNotice(text) {
   try { ({ items } = await api.items(orderId)); }
   catch { throw new Error('Jumia order item lookup failed'); }
   if (!Array.isArray(items) || !items.length) throw new Error('Jumia returned no order items');
+  if (telegramEnabled && items.every(item => {
+    const shop = store.get('sellerShop:' + item.shopId?.toLowerCase());
+    return shop?.legacy && shop.owner === telegramOwner && (store.get('sellerMembership:' + telegramOwner) || []).includes('sellerShop:' + shop.id);
+  })) return;
   const lines = [];
   const photos = new Map();
   let shopNames = store.get('ownerShopNames') || {};

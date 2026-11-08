@@ -56,7 +56,7 @@ export function eraseSeller(store, user) {
       )
         store.remove(k);
       else if (
-        ["sellerAlert:", "shipment:", "dropoff:", "sellerAlertSent:"].some(
+        ["sellerAlert:", "shipment:", "dropoff:", "sellerAlertSent:", "sellerOrderDiscovery:", "sellerOrderTelegram:"].some(
           (prefix) =>
             [...ownedIds].some(
               (id) => k === prefix + id || k.startsWith(prefix + id + ":"),

@@ -661,7 +661,7 @@ test('restart marks interrupted jobs for review without repeating a possible wri
 test('order discovery recovers a two-week outage using the persisted cursor',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');const cursor=Date.now()-14*86400000;
   h.app.store.set('sellerAlertShops',[shopA]);h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net',cursor});
-  h.setHandler(url=>{assert.ok(Date.parse(url.searchParams.get('createdAfter')+'Z')<Date.now()-13*86400000);return Response.json({orders:[]});});
+  h.setHandler(url=>{if(url.pathname==='/shops')return Response.json({shops:[]});assert.ok(Date.parse(url.searchParams.get('updatedAfter')+'Z')<Date.now()-13*86400000);assert.equal(url.searchParams.has('createdAfter'),false);return Response.json({orders:[]});});
   await h.app.scanSellerAlerts();assert.ok(h.app.store.get('sellerAlert:'+shopA).cursor>cursor);
 });
 
@@ -768,4 +768,52 @@ test('verified owner WhatsApp links legacy shops and shipment following repairs 
   status='DELIVERED'; const before=h.sent.length;
   await h.app.scanShipmentWatches();await h.app.deliverSellerNotifications();
   assert.equal(h.sent.length,before);
+});
+
+test('pending order discovery works before WhatsApp setup and catches orders older than verification', async t => {
+  const h=harness(t);h.connect(shopA,'Shop A');
+  const queries=[];
+  h.setHandler(url=>{
+    if(url.pathname==='/shops')return Response.json({shops:[]});
+    if(url.pathname==='/orders'){queries.push(url.searchParams);return Response.json({orders:[{id:orderId,number:'MISSED-1',shopIds:[shopA],createdAt:new Date(Date.now()-86400000).toISOString()}]});}
+    return Response.json({orderId,items:[item()]});
+  });
+  await h.app.scanSellerAlerts();
+  await h.app.deliverTelegramReplies();
+  assert.match(textReplies(h),/New Jumia order · Shop A\nOrder MISSED-1/);
+  assert.equal(h.sent.length,0);
+  assert.ok(h.app.store.get('sellerOrderDiscovery:'+shopA).cursor);
+  // Linking later must recover WhatsApp independently without duplicating Telegram.
+  await h.app.configureAccountAlerts(user,user,'alertSet','2348111111111');
+  const code=h.sent[0].text.match(/\b\d{6}\b/)[0];
+  await h.app.configureAccountAlerts(user,user,'alertVerify',code);
+  const discovery=h.app.store.get('sellerOrderDiscovery:'+shopA);
+  h.app.store.set('sellerOrderDiscovery:'+shopA,{...discovery,reconciledAt:1});
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(h.sent.filter(s=>s.text.includes('MISSED-1')).length,1);
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage'&&r.body.text.includes('MISSED-1')).length,1);
+  assert.ok(queries.some(q=>q.get('status')==='PENDING'));
+  assert.ok(queries.every(q=>q.has('updatedAfter')&&!q.has('createdAfter')));
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(h.sent.filter(s=>s.text.includes('MISSED-1')).length,1);
+});
+
+test('WhatsApp outage does not block Telegram order alerts and failed item lookup retries', async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net',cursor:Date.now()});
+  let broken=true;
+  h.setHandler(url=>{
+    if(url.pathname==='/shops')return Response.json({shops:[]});
+    if(url.pathname==='/orders')return Response.json({orders:[{id:orderId,shopIds:[shopA],number:'RECOVERED'}]});
+    return broken?Response.json({message:'not ready'},{status:400}):Response.json({orderId,items:[item()]});
+  });
+  h.app.wa.online=false;
+  await h.app.scanSellerAlerts();
+  assert.equal(h.app.store.get('sellerOrderDiscovery:'+shopA),undefined);
+  broken=false;
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.match(textReplies(h),/RECOVERED/);
+  assert.equal(h.sent.length,0);
+  h.app.wa.online=true;await h.app.deliverSellerNotifications();
+  assert.equal(h.sent.filter(s=>s.text.includes('RECOVERED')).length,1);
 });
