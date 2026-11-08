@@ -661,8 +661,9 @@ test('restart marks interrupted jobs for review without repeating a possible wri
 test('order discovery recovers a two-week outage using the persisted cursor',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');const cursor=Date.now()-14*86400000;
   h.app.store.set('sellerAlertShops',[shopA]);h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net',cursor});
-  h.setHandler(url=>{if(url.pathname==='/shops')return Response.json({shops:[]});assert.ok(Date.parse(url.searchParams.get('updatedAfter')+'Z')<Date.now()-13*86400000);assert.equal(url.searchParams.has('createdAfter'),false);return Response.json({orders:[]});});
-  await h.app.scanSellerAlerts();assert.ok(h.app.store.get('sellerAlert:'+shopA).cursor>cursor);
+  let oldWindowChecked=false;
+  h.setHandler(url=>{if(url.pathname==='/shops')return Response.json({shops:[]});if(url.searchParams.has('updatedAfter')){assert.ok(Date.parse(url.searchParams.get('updatedAfter')+'Z')<Date.now()-13*86400000);assert.equal(url.searchParams.has('createdAfter'),false);oldWindowChecked=true;}else assert.ok(url.searchParams.has('createdAfter'));return Response.json({orders:[]});});
+  await h.app.scanSellerAlerts();assert.ok(h.app.store.get('sellerAlert:'+shopA).cursor>cursor);assert.ok(oldWindowChecked);
 });
 
 test('pending orders include the documented shopIds array and item-level status without a summary status',async t=>{
@@ -793,7 +794,9 @@ test('pending order discovery works before WhatsApp setup and catches orders old
   assert.equal(h.sent.filter(s=>s.text.includes('MISSED-1')).length,1);
   assert.equal(h.replies.filter(r=>r.method==='sendMessage'&&r.body.text.includes('MISSED-1')).length,1);
   assert.ok(queries.some(q=>q.get('status')==='PENDING'));
-  assert.ok(queries.every(q=>q.has('updatedAfter')&&!q.has('createdAfter')));
+  assert.ok(queries.some(q=>q.has('updatedAfter')));
+  assert.ok(queries.some(q=>q.has('createdAfter')));
+  assert.ok(queries.every(q=>q.has('updatedAfter')!==q.has('createdAfter')));
   await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
   assert.equal(h.sent.filter(s=>s.text.includes('MISSED-1')).length,1);
 });
@@ -816,4 +819,64 @@ test('WhatsApp outage does not block Telegram order alerts and failed item looku
   assert.equal(h.sent.length,0);
   h.app.wa.online=true;await h.app.deliverSellerNotifications();
   assert.equal(h.sent.filter(s=>s.text.includes('RECOVERED')).length,1);
+});
+
+test('recovery catches recent ready-to-ship orders missed before verification even after cursor advances', async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net',enabledAt:Date.now(),cursor:Date.now()});
+  h.app.store.set('sellerOrderDiscovery:'+shopA,{cursor:Date.now(),startedAt:Date.now(),reconciledAt:1});
+  const queries=[];
+  h.setHandler(url=>{
+    if(url.pathname==='/shops')return Response.json({shops:[]});
+    if(url.pathname==='/orders'){
+      queries.push(url.searchParams);
+      // Jumia's updated window has already moved past this order.
+      return Response.json({orders:url.searchParams.has('createdAfter')?[{id:orderId,number:'MISSED-READY',shopIds:[shopA],createdAt:new Date(Date.now()-86400000).toISOString()}]:[]});
+    }
+    return Response.json({orderId,items:[item(shopA,{status:'READY_TO_SHIP'})]});
+  });
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.match(textReplies(h),/MISSED-READY/);
+  assert.match(textReplies(h),/Status: READY_TO_SHIP/);
+  assert.equal(h.sent.filter(s=>s.text.includes('MISSED-READY')).length,1);
+  h.app.store.set('sellerOrderDiscovery:'+shopA,{...h.app.store.get('sellerOrderDiscovery:'+shopA),reconciledAt:1});
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(h.sent.filter(s=>s.text.includes('MISSED-READY')).length,1);
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage'&&r.body.text.includes('MISSED-READY')).length,1);
+  assert.ok(queries.every(q=>!(q.has('updatedAfter')&&q.has('createdAfter'))));
+});
+
+test('a failed updated-date query does not block created-date recovery and scan failure is visible', async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.connect(shopB,'Private shop',other);
+  h.setHandler(url=>{
+    if(url.pathname==='/shops')return Response.json({shops:[]});
+    if(url.pathname==='/orders')return url.searchParams.has('updatedAfter')?Response.json({}, {status:400}):Response.json({orders:[{id:orderId,number:'CREATED-RECOVERY',shopIds:[shopA]}]});
+    return Response.json({orderId,items:[item()]});
+  });
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.match(textReplies(h),/CREATED-RECOVERY/);
+  assert.equal(h.app.store.get('sellerOrderDiscovery:'+shopA),undefined);
+  await h.dispatch([{text:'/alert_status'}]);
+  assert.match(textReplies(h),/Scan result: 1 failure\(s\), HTTP_400/);
+  assert.match(textReplies(h),/WhatsApp destination: Not linked/);
+  assert.doesNotMatch(textReplies(h),/Private shop/);
+});
+
+test('catch-up does not alert historical cancelled or shipped orders and splits large pending notices',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');
+  let status='CANCELED';
+  h.setHandler(url=>{
+    if(url.pathname==='/shops')return Response.json({shops:[]});
+    if(url.pathname==='/orders')return Response.json({orders:[{id:orderId,number:'BULKY',shopIds:[shopA],createdAt:new Date(Date.now()-86400000).toISOString()}]});
+    return Response.json({orderId,items:[item(shopA,{status,product:{name:'Glass '.repeat(1000)}})]});
+  });
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.length,0);
+  status='SHIPPED';await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.length,0);
+  status='PENDING';await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  const parts=h.replies.filter(r=>r.method==='sendMessage');
+  assert.ok(parts.length>1);
+  assert.ok(parts.every(part=>Array.from(part.body.text).length<=1800));
+  assert.match(parts.map(part=>part.body.text).join(''),/BULKY/);
 });

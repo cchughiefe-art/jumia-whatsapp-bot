@@ -43,6 +43,9 @@ Readiness currently reflects the platform owner's integration, not every seller'
 
 ## Recovery procedures
 
+- Order discovery reconciles recent created orders separately from updated-date windows every five minutes, and recovers both Pending and Ready to Ship orders. Each query can fail independently without blocking notices found by another query; discovery cursors advance only after all queries and item lookups succeed. Telegram and WhatsApp keep independent deduplication and durable queues.
+- In the bot's private Telegram chat, `/alert_status` shows only the sender's owned shops: scan timestamps in Lagos time, rows checked, safe failure codes, linked destination state and pending/dead WhatsApp queue counts. The console reports queue counts and transport acceptance without order IDs or destination numbers. Acceptance is not proof that the recipient read the message.
+
 - Manual backup: `npm run backup -- /secure/backup-parent`.
 - Restore drill: set `RESTORE_PARENT` to a private directory, then `npm run restore -- /path/to/snapshot.db`. It creates a **new** directory and does not overwrite the live database. Restores clear process leases and staged confirmation actions, and retain queued deliveries.
 - To promote a restore: stop the bot, verify no other instance is running, preserve the current database/session, point DATA_DIR at the verified restore directory, then start once and reconcile orders against Jumia before accepting writes. Never remove an active lease just to run a second worker.
