@@ -91,6 +91,25 @@ async function telegram(method, body) {
   return data.result;
 }
 
+const telegramProfile = {
+  description: 'Manage your Jumia shop from Telegram.\n\n• Order alerts on Telegram and linked WhatsApp\n• Cancellation updates for notified orders\n• Pending, Ready to Ship, Shipped and other filters\n• Packing, shipping labels, stock and product tools\n• Multiple shops and staff access\n\n20 free order alerts for eligible new vendors.\nThen ₦20/order, ₦500/30 orders or ₦1,000/60 orders. Manual payments only.\n\nIndependent tool, not an official Jumia service. Tap Start to connect or try the demo.',
+  short_description: 'Jumia seller tools: Telegram & WhatsApp order alerts, shipping labels, stock and products. Try 20 free order alerts.'
+};
+async function configureTelegramProfile() {
+  const hash=createHash('sha256').update(JSON.stringify(telegramProfile)).digest('hex');
+  if(store.get('telegramProfilePublished')?.hash===hash)return;
+  if(telegramProfile.description.length>512||telegramProfile.short_description.length>120)throw Error('Telegram profile exceeds its text limits');
+  for(const language_code of ['', 'en']) {
+    await telegram('setMyDescription',{description:telegramProfile.description,language_code});
+    await telegram('setMyShortDescription',{short_description:telegramProfile.short_description,language_code});
+    const description=await telegram('getMyDescription',{language_code});
+    const about=await telegram('getMyShortDescription',{language_code});
+    if(description?.description!==telegramProfile.description||about?.short_description!==telegramProfile.short_description)throw Error('Telegram profile readback did not match');
+  }
+  store.set('telegramProfilePublished',{hash,verifiedAt:Date.now()});
+  console.log('Telegram bot description and About verified');
+}
+
 let deliveringReplies = false;
 const navigation = new Navigation();
 const navigationContext = new AsyncLocalStorage();
@@ -1805,6 +1824,7 @@ async function tick() {
   const service=(name,work)=>supervisor.add(name,c.pollSeconds*1000,async()=>{await work();operations.success(name);});
   service('jumia',()=>monitor.scan());service('ownerFeeds',()=>monitor.checkFeeds());service('writeRecovery',recoverWriteFeeds);
   if(telegramEnabled){
+    supervisor.add('telegramProfile',300000,configureTelegramProfile);
     service('telegramReplies',deliverTelegramReplies);service('feedReplies',deliverTelegramNotices);
     service('ownerAlerts',async()=>{if(wa.online)await deliverOrderNotices();});
     service('cancellationAlerts',()=>cancellationAlerts.scan());
