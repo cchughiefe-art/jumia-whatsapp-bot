@@ -8,7 +8,7 @@ const home = route => ['home:menu','tools:home','/start','/menu','/tools','/canc
 export function navigationRoute(action = '') {
   if (home(action)) return 'home:menu';
   const [namespace, operation] = action.split(':');
-  if(namespace==='tools'&&['billing','billingAdmin','billingHistory','billingReceipts','billingUsage'].includes(operation))return action;
+  if(namespace==='tools'&&['billing','billingAdmin','billingHistory','billingReceipts','billingUsage','billingGifts'].includes(operation))return action;
   if (namespace === 'tools' && toolReads.has(operation)) return action;
   if (namespace === 'seller' && sellerReads.has(operation)) return action;
   if (['home:health','home:activity','home:attention','feed:latest','orders:pending','orders:ready','orders:resume'].includes(action)) return action;

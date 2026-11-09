@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {randomBytes} from 'node:crypto';
+import {randomBytes,randomUUID} from 'node:crypto';
 import {Store} from '../src/store.js';
 import {Billing,bundles,freeTrialOrders} from '../src/billing.js';
 import {eraseSeller} from '../src/privacy.js';
@@ -23,6 +23,47 @@ test('published pricing is exactly NGN20 for one and NGN500 for 30, with bank de
   assert.deepEqual(bundles.single,{name:'1 order',amount:20,credits:1});assert.equal(bundles.bundle.amount,500);assert.equal(bundles.bundle.credits,30);
   const f=fixture(t);assert.throws(()=>f.b.enable(other),/Only/);assert.throws(()=>f.b.saveBank(other,'Bad'),/Only/);
   f.store.remove('billingSettings');assert.throws(()=>f.b.enable(owner),/bank/);
+});
+
+test('free-credit gifts are owner-only, exact, idempotent and never become paid receipts',t=>{
+  const f=fixture(t),id=randomUUID();assert.throws(()=>f.b.grantGift(other,user,7,id),/Only/);
+  assert.throws(()=>f.b.grantGift(owner,other,7,id),/connected/);assert.throws(()=>f.b.grantGift(owner,user,0,id),/Choose/);
+  assert.equal(f.b.grantGift(owner,user,7,id).replayed,false);assert.equal(f.b.grantGift(owner,user,7,id).replayed,true);
+  assert.throws(()=>f.b.grantGift(owner,user,8,id),/already/);assert.equal(f.b.balance(user).available,7);
+  assert.equal(f.b.account(user).bonus.available,7);assert.equal(f.b.invoices(user).length,0);assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM billing_payments').get().n,0);
+});
+
+test('gift reservations refund on terminal failures and consume once across both channels',t=>{
+  const f=fixture(t);f.b.grantGift(owner,user,2,randomUUID());f.queue('telegram:bonus');f.queue('whatsapp:bonus','WhatsApp');
+  const ticket=f.b.begin('telegram:bonus');f.b.begin('whatsapp:bonus');assert.deepEqual(f.b.account(user).bonus,{available:1,held:1,used:0});
+  f.store.updateAlert('telegram:bonus','dead');f.b.releaseIfTerminal('telegram:bonus');assert.equal(f.b.account(user).bonus.held,1);
+  f.store.updateAlert('whatsapp:bonus','dead');f.b.releaseIfTerminal('whatsapp:bonus');f.b.releaseIfTerminal('whatsapp:bonus');assert.deepEqual(f.b.account(user).bonus,{available:2,held:0,used:0});
+  const retry=f.b.begin('telegram:bonus');f.b.finish(retry);f.b.finish(retry);assert.deepEqual(f.b.account(user).bonus,{available:1,held:0,used:1});assert.equal(f.b.balance(user).used,1);
+});
+
+test('trial credits reserve before gifted credits, including the last trial credit and mixed reservations',t=>{
+  const f=fixture(t);f.store.set('billingAccount:'+user,{...f.b.account(user),trialEligible:true});f.b.startTrial(user);f.b.grantGift(owner,user,3,randomUUID());
+  const tickets=[];for(let i=0;i<20;i++){f.queue('telegram:trial-'+i,'Telegram','trial-'+i);tickets.push(f.b.begin('telegram:trial-'+i));}
+  assert.deepEqual(f.b.account(user).bonus,{available:3,held:0,used:0});assert.equal(f.b.trial(user).held,20);
+  f.queue('telegram:gift','Telegram','gift');const gift=f.b.begin('telegram:gift');assert.equal(f.b.account(user).bonus.held,1);assert.equal(f.b.trial(user).held,20);
+  f.b.finish(gift);f.b.finish(tickets[0]);assert.equal(f.b.trial(user).used,1);assert.equal(f.b.trial(user).held,19);assert.equal(f.b.account(user).bonus.used,1);
+});
+
+test('gift credits remain separate from an older paid balance and free gifts can be forfeited on erasure',t=>{
+  const f=fixture(t);f.paid();f.queue('telegram:paid');f.b.finish(f.b.begin('telegram:paid'));
+  const id=randomUUID();f.b.grantGift(owner,user,5,id);f.queue('telegram:gift','Telegram','gift-order');f.b.finish(f.b.begin('telegram:gift'));
+  assert.equal(f.b.account(user).bonus.available,4);assert.equal(f.b.balance(user).available,33);assert.throws(()=>eraseSeller(f.store,user),/still has/);
+  f.store.db.prepare('UPDATE billing_credits SET available=4,used=31 WHERE user=?').run(user);eraseSeller(f.store,user);
+  assert.equal(f.store.get('billingGift:'+id),undefined);assert.throws(()=>f.b.grantGift(owner,user,5,id),/already processed/);
+});
+
+test('image payment claims remain encrypted, scoped and uncredited until exact bank verification',t=>{
+  const f=fixture(t),i=f.b.create(user,'bundle'),receipt={type:'photo',fileId:'receipt-photo-0123456789',size:4000,source:user};
+  assert.throws(()=>f.b.report(other,i.id,undefined,{...receipt,source:other}),/not available/);
+  assert.throws(()=>f.b.report(user,i.id,undefined,{...receipt,size:11*1024*1024}),/image/);
+  f.b.report(user,i.id,undefined,receipt);assert.equal(f.b.invoice(i.id,user).state,'review');assert.equal(f.b.balance(user).available,0);
+  assert.ok(!f.store.db.prepare('SELECT body FROM billing_invoices WHERE id=?').get(i.id).body.includes(receipt.fileId));
+  f.b.approve(owner,i.id,'ACTUAL-BANK-123456',500);assert.equal(f.b.balance(user).available,30);
 });
 test('existing sellers and the owner retain free access while new sellers are trial eligible before payment activation',t=>{
   const f=fixture(t);f.store.remove('billing:grandfathered');f.store.set('sellerMembership:400',['sellerShop:old']);

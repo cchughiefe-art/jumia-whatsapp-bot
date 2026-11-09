@@ -263,7 +263,8 @@ test('billing UI submits claims without credits and requires owner bank verifica
   await f.tools.handle(user,user,'',button(f,'500'));
   const invoice=b.invoices(user)[0];assert.equal(invoice.credits,30);assert.equal(invoice.amount,500);
   await f.tools.handle(user,user,'',button(f,'I have paid'));
-  await f.tools.handle(user,user,'CLAIM-123456');assert.equal(b.balance(user).available,0);
+  await f.tools.handle(user,user,'',undefined,undefined,undefined,{photo:[{file_id:'receipt-photo-0123456789',file_size:4000}]});assert.equal(b.balance(user).available,0);
+  assert.equal(b.invoice(invoice.id,user).receipt.fileId,'receipt-photo-0123456789');
   await f.tools.handle(owner,owner,'','tools:billingAdmin');await f.tools.handle(owner,owner,'',button(f,'Review NGN'));
   await f.tools.handle(owner,owner,'',button(f,'Verify received'));
   await f.tools.handle(owner,owner,'500 ACTUAL-BANK-123456');assert.equal(b.balance(user).available,0);
@@ -271,6 +272,31 @@ test('billing UI submits claims without credits and requires owner bank verifica
   await f.tools.handle(other,other,'',confirm);assert.equal(b.balance(user).available,0);
   await f.tools.handle(owner,owner,'',confirm);assert.equal(b.balance(user).available,30);
   await f.tools.handle(owner,owner,'',confirm);assert.equal(b.balance(user).available,30);
+});
+
+test('owner can choose a vendor and exact extra free-credit amount with a one-use confirmation',async t=>{
+  const f=fixture(t),b=f.tools.billing;f.connect(user);f.store.set('billingAccount:'+user,{mode:'credits',trialEligible:false,createdAt:Date.now()});
+  await f.tools.handle(owner,owner,'','tools:billingAdmin');await f.tools.handle(owner,owner,'',button(f,'Give extra free'));
+  await f.tools.handle(owner,owner,'',button(f,'Shop A'));
+  await f.tools.handle(owner,owner,'7');assert.match(f.replies.at(-1).text,/7 extra FREE/);assert.equal(b.balance(user).available,0);
+  const confirm=button(f,'Confirm 7 free');
+  await f.tools.handle(other,other,'',confirm);assert.equal(b.balance(user).available,0);
+  await f.tools.handle(owner,owner,'',confirm);await f.tools.handle(owner,owner,'',confirm);assert.equal(b.balance(user).available,7);
+  assert.equal(b.invoices(user).length,0);assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM billing_payments').get().n,0);
+});
+
+test('receipt upload requires an image, preserves correction flow, and lets only the seller and owner view the proof',async t=>{
+  const f=fixture(t),b=f.tools.billing;f.connect(user);b.saveBank(owner,'Test Bank | 0123456789 | Test Owner');b.enable(owner);
+  f.store.set('billingAccount:'+user,{mode:'credits',trialEligible:false,createdAt:Date.now()});
+  await f.tools.handle(user,user,'/billing');await f.tools.handle(user,user,'',button(f,'500'));const inv=b.invoices(user)[0];
+  await f.tools.handle(user,user,'',button(f,'I have paid'));await f.tools.handle(user,user,'I paid');assert.match(f.replies.at(-1).text,/Upload a receipt screenshot/);assert.equal(f.tools.flows.get(user).kind,'billingReceipt');
+  f.tools.flows.clear(); // A server restart must retain the pending invoice association.
+  await f.tools.handle(user,user,'',undefined,undefined,undefined,{document:{file_id:'receipt-file-0123456789',file_size:4000,mime_type:'image/png'}});
+  assert.equal(b.invoice(inv.id,user).state,'review');assert.equal(b.balance(user).available,0);
+  const view=button(f,'View payment receipt');await f.tools.handle(other,other,'',view);assert.equal(f.network.filter(r=>r.method==='sendDocument').length,0);
+  await f.tools.handle(user,user,'',view);assert.equal(f.network.filter(r=>r.method==='sendDocument').length,1);
+  await f.tools.handle(owner,owner,'','tools:billingAdmin');await f.tools.handle(owner,owner,'',button(f,'Review NGN'));await f.tools.handle(owner,owner,'',button(f,'View payment receipt'));
+  assert.equal(f.network.filter(r=>r.method==='sendDocument').length,2);assert.equal(b.balance(user).available,0);
 });
 
 test('bank setup accepts natural replies and a bare command opens the form without enabling billing',async t=>{

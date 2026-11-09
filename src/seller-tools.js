@@ -461,12 +461,16 @@ export class SellerTools {
       : [row('View sample order', 'demo:order'), row('Try sample stock update', 'demo:stock')];
     return this.reply(chat, text[step] || text.home, [...buttons, row('Connect my Jumia shop', 'connect'), home]);
   }
-  async handle(user, chat, input, action = '', callbackId, updateId) {
+  async handle(user, chat, input, action = '', callbackId, updateId,message) {
     if((action&&!action.startsWith('tools:catalog'))||['/start','/menu','/cancel','/tools'].includes(input))this.catalog.cancelLookup(user);
     const join = input.match(/^\/(?:join\s+|start\s+invite_)([a-f0-9]{24})$/);
     const toolAction = action.startsWith('tools:');
     const command = input.match(/^\/(digest|remind|plan_set|default_plan|grant_plan|reply_ticket|close_ticket|billing|billing_bank)(?:\s+(.*))?$/s);
     if (action && !toolAction) this.flows.delete(user);
+    if(action||input.startsWith('/'))this.store.remove('billingReceiptFlow:'+user);
+    if(!action&&!input.startsWith('/')&&!this.flows.has(user)){
+      const receipt=this.store.get('billingReceiptFlow:'+user);if(receipt)this.flows.set(user,receipt);
+    }
     const flow = this.flows.get(user);
     const legacyStaff = this.config.shopId && (this.store.get('staff:' + this.config.shopId) || []).some(entry => entry.id === user);
     const dashboardNav = !legacyStaff && (['/start','/menu','/tools','/cancel'].includes(input) || action === 'home:menu' || action === 'home:setup');
@@ -477,7 +481,7 @@ export class SellerTools {
     if (toolAction) this.flows.delete(user);
     if (action && callbackId) await this.telegram('answerCallbackQuery', { callback_query_id: callbackId }).catch(() => {});
     try {
-      if(await this.billingUI.handle(user,chat,input,action))return true;
+      if(await this.billingUI.handle(user,chat,input,action,message))return true;
       if (join) { await this.join(user, chat, join[1]); return true; }
       if (newStart || dashboardNav) { if(input==='/cancel')this.cancel?.(user);await this.menu(user, chat); return true; }
       if (command) { await this.command(user, chat, command[1], command[2] || ''); return true; }
@@ -518,7 +522,7 @@ export class SellerTools {
       else if (operation === 'settings') await this.settings(user, chat);
       else if (operation === 'alertHistory') await this.alertHistory(user, chat, /^\d{1,5}$/.test(key || '') ? Number(key) : 0);
       else if (operation === 'privacy') {
-        await this.reply(chat,'Privacy and live-data deletion\nDisconnect removes a shop connection. Delete account also removes your live bot drafts, cached labels, alerts and memberships. It does not delete Jumia listings or orders. Resolve any remaining paid order-credit balance before deletion; unused free trial credits are forfeited. Live billing records are removed; hashed payment-reference and trial-claim markers remain to prevent duplicate credit or repeated trials. Security audit records are retained for 180 days; backup snapshots expire separately after 14 automatic snapshots. Previously sent Telegram/WhatsApp messages cannot be recalled by this deletion.',[...(user!==this.owner?[this.choice(user,'eraseAccount',{},'Delete my live bot account')]:[]),home]);
+        await this.reply(chat,'Privacy and live-data deletion\nDisconnect removes a shop connection. Delete account also removes your live bot drafts, cached labels, alerts and memberships. It does not delete Jumia listings or orders. Resolve any remaining paid order-credit balance before deletion; unused free trial and gift credits are forfeited. Live billing records are removed; hashed payment-reference, gift-confirmation and trial-claim markers remain to prevent duplicate credit or repeated trials. Security audit records are retained for 180 days; backup snapshots expire separately after 14 automatic snapshots. Previously sent Telegram/WhatsApp messages cannot be recalled by this deletion.',[...(user!==this.owner?[this.choice(user,'eraseAccount',{},'Delete my live bot account')]:[]),home]);
       } else if (operation === 'eraseAccount') {
         const link=this.links.get(key);if(user===this.owner||!link||link.user!==user||link.kind!=='eraseAccount'||link.expires<=Date.now())throw Error('Deletion link expired.');
         const code=this.store.stage(user,{kind:'eraseAccount'});

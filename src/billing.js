@@ -42,8 +42,30 @@ export class Billing {
   }
   trial(user) {
     const a=this.account(user),w=this.balance(user),granted=a.trial?.granted||0;
-    const remaining=Math.max(0,granted-w.used),held=Math.min(w.held,remaining);
-    return {granted,available:Math.min(w.available,Math.max(0,remaining-held)),held,used:Math.min(granted,w.used),eligible:Boolean(a.trialEligible)};
+    const used=Math.max(0,w.used-(a.bonus?.used||0)),remaining=Math.max(0,granted-used),held=Math.min(Math.max(0,w.held-(a.bonus?.held||0)),remaining);
+    return {granted,available:Math.min(w.available,Math.max(0,remaining-held)),held,used:Math.min(granted,used),eligible:Boolean(a.trialEligible)};
+  }
+  giftTarget(actor,user){
+    if(actor!==this.owner)throw Error('Only the bot owner can grant free credits.');
+    if(!person(user)||user===this.owner||(this.store.get('sellerMembership:'+user)||[]).every(k=>this.store.get(k)?.owner!==user))throw Error('Choose a connected shop owner.');
+    if(this.account(user).mode==='free')throw Error('This seller already has free access and does not need order credits.');
+    return this.startTrial(user);
+  }
+  grantGift(actor,user,credits,id){
+    if(actor!==this.owner)throw Error('Only the bot owner can grant free credits.');
+    if(!Number.isSafeInteger(credits)||credits<1||credits>100000||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id||''))throw Error('Choose 1–100,000 whole order credits and a valid confirmation.');
+    return this.store.transaction(()=>{
+      const key='billingGift:'+id,prior=this.store.get(key);
+      if(prior){if(prior.user!==user||prior.credits!==credits)throw Error('This grant confirmation has already been used.');return {replayed:true,...prior};}
+      if(this.store.get('billingGiftClaim:'+hash(id)))throw Error('This grant was already processed.');
+      const a=this.giftTarget(actor,user),bonus={available:0,held:0,used:0,...a.bonus};bonus.available+=credits;
+      this.store.db.prepare('INSERT INTO billing_credits(user,available) VALUES (?,?) ON CONFLICT(user) DO UPDATE SET available=available+excluded.available').run(user,credits);
+      this.store.set('billingAccount:'+user,{...a,bonus});
+      const grant={user,credits,at:this.now()};this.store.set(key,grant);this.store.set('billingGiftClaim:'+hash(id),true);
+      this.store.audit({at:this.now(),user:actor,action:'Free order credits granted',seller:user,credits,grantId:id});
+      this.store.set('supportNotice:billing-gift:'+id,{user,text:'You received '+credits+' extra free order credits. Open Billing to view your balance.'});
+      this.wake(user);return {replayed:false,...grant};
+    });
   }
   balance(user) { this.account(user);return this.store.db.prepare('SELECT available,held,used FROM billing_credits WHERE user=?').get(user)||{available:0,held:0,used:0}; }
   usage(user,offset=0) {
@@ -87,13 +109,15 @@ export class Billing {
       return this.invoice(id,user);
     });
   }
-  report(user,id,reference) {
-    if(!/^[A-Za-z0-9][A-Za-z0-9._/-]{5,99}$/.test(reference))throw Error('Enter the bank transfer reference (6–100 letters, digits, dots, slashes or hyphens).');
+  report(user,id,reference,receipt) {
+    if(reference!==undefined&&!/^[A-Za-z0-9][A-Za-z0-9._/-]{5,99}$/.test(reference))throw Error('Enter the bank transfer reference (6–100 letters, digits, dots, slashes or hyphens).');
+    if(receipt&&(!['photo','document'].includes(receipt.type)||!/^[A-Za-z0-9_-]{10,512}$/.test(receipt.fileId||'')||!Number.isSafeInteger(receipt.size)||receipt.size<1||receipt.size>10*1024*1024||receipt.source!==String(user)))throw Error('Send a receipt image up to 10 MB.');
+    if(reference===undefined&&!receipt)throw Error('Upload a receipt image.');
     return this.store.transaction(()=>{
       const inv=this.invoice(id,user);
-      if(inv.state==='review'&&inv.reference===reference)return inv;
-      if(inv.state!=='unpaid'||inv.expires<=this.now())throw Error('This invoice is no longer open. Create a new one if needed.');
-      this.store.db.prepare('UPDATE billing_invoices SET state=?,body=? WHERE id=?').run('review',this.store.seal(JSON.stringify({...inv,reference})),id);
+      if(inv.state==='review'&&((receipt&&inv.receipt?.fileId===receipt.fileId)||(!receipt&&inv.reference===reference)))return inv;
+      if(inv.state!=='unpaid'||inv.expires<=this.now())throw Error('This invoice is no longer open. Contact Payment help about any money already sent before paying again.');
+      this.store.db.prepare('UPDATE billing_invoices SET state=?,body=? WHERE id=?').run('review',this.store.seal(JSON.stringify({...inv,...(reference?{reference}:{}),...(receipt?{receipt:{...receipt,at:this.now()}}:{})})),id);
       this.store.set('supportNotice:billing-review:'+id,{user:this.owner,text:'Manual payment needs review\nInvoice '+id+'\nSeller '+user+'\nNGN '+inv.amount+' for '+inv.credits+' order credits. Open Billing admin and verify the bank receipt independently.'});
       return this.invoice(id,user);
     });
@@ -137,8 +161,11 @@ export class Billing {
       if(usage?.state==='charged'||usage?.state==='reserved')return {allowed:true,key,user:row.owner};
       const balance=this.balance(row.owner);
       if(balance.available<1){this.park(row);return {allowed:false};}
+      const account=this.account(row.owner),bonus=account.bonus;
+      const creditSource=this.trial(row.owner).available>0?'trial':bonus?.available>0?'bonus':'paid';
       this.store.db.prepare('UPDATE billing_credits SET available=available-1,held=held+1 WHERE user=?').run(row.owner);
-      this.store.db.prepare("INSERT INTO billing_order_usage VALUES (?,?,'reserved',?,?) ON CONFLICT(id) DO UPDATE SET state='reserved'").run(key,row.owner,this.store.seal(JSON.stringify({shopId:row.tenant,orderNumber:detail.orderNumber,orderId:b.orderId})),this.now());
+      if(creditSource==='bonus')this.store.set('billingAccount:'+row.owner,{...account,bonus:{...bonus,available:bonus.available-1,held:bonus.held+1}});
+      this.store.db.prepare("INSERT INTO billing_order_usage VALUES (?,?,'reserved',?,?) ON CONFLICT(id) DO UPDATE SET state='reserved',body=excluded.body").run(key,row.owner,this.store.seal(JSON.stringify({shopId:row.tenant,orderNumber:detail.orderNumber,orderId:b.orderId,creditSource})),this.now());
       return {allowed:true,key,user:row.owner};
     });
   }
@@ -146,7 +173,11 @@ export class Billing {
     if(!ticket?.key)return;
     return this.store.transaction(()=>{
     const changed=this.store.db.prepare("UPDATE billing_order_usage SET state='charged' WHERE id=? AND state='reserved'").run(ticket.key).changes;
-    if(changed){this.store.db.prepare('UPDATE billing_credits SET held=held-1,used=used+1 WHERE user=?').run(ticket.user);this.lowNotice(ticket.user);}
+    if(changed){
+      const usage=this.store.db.prepare('SELECT body FROM billing_order_usage WHERE id=?').get(ticket.key);
+      if(JSON.parse(this.store.unseal(usage.body)).creditSource==='bonus'){const a=this.account(ticket.user);this.store.set('billingAccount:'+ticket.user,{...a,bonus:{...a.bonus,held:a.bonus.held-1,used:a.bonus.used+1}});}
+      this.store.db.prepare('UPDATE billing_credits SET held=held-1,used=used+1 WHERE user=?').run(ticket.user);this.lowNotice(ticket.user);
+    }
     });
   }
   releaseIfTerminal(deliveryId) {
@@ -159,7 +190,11 @@ export class Billing {
     if(open)return;
     this.store.transaction(()=>{
       const changed=this.store.db.prepare("UPDATE billing_order_usage SET state='released' WHERE id=? AND state='reserved'").run(key).changes;
-      if(changed)this.store.db.prepare('UPDATE billing_credits SET held=held-1,available=available+1 WHERE user=?').run(row.owner);
+      if(changed){
+        const usage=this.store.db.prepare('SELECT body FROM billing_order_usage WHERE id=?').get(key);
+        if(JSON.parse(this.store.unseal(usage.body)).creditSource==='bonus'){const a=this.account(row.owner);this.store.set('billingAccount:'+row.owner,{...a,bonus:{...a.bonus,held:a.bonus.held-1,available:a.bonus.available+1}});}
+        this.store.db.prepare('UPDATE billing_credits SET held=held-1,available=available+1 WHERE user=?').run(row.owner);
+      }
     });
   }
   lowNotice(user) {

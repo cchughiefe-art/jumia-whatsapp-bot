@@ -551,7 +551,7 @@ export class Store {
         .run(now - 7 * 86400000);
       for (const { k } of this.db
         .prepare(
-          "SELECT k FROM kv WHERE k LIKE 'productDraft:%' OR k LIKE 'shipment:%' OR k LIKE 'shipmentEvent:%' OR k LIKE 'cancelledAlert:%' OR k LIKE 'staffInvite:%' OR k LIKE 'onboarding:%' OR k LIKE 'bulk:%'",
+          "SELECT k FROM kv WHERE k LIKE 'productDraft:%' OR k LIKE 'shipment:%' OR k LIKE 'shipmentEvent:%' OR k LIKE 'cancelledAlert:%' OR k LIKE 'staffInvite:%' OR k LIKE 'onboarding:%' OR k LIKE 'billingReceiptFlow:%' OR k LIKE 'bulk:%'",
         )
         .all()) {
         const value = this.get(k),

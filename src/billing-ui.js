@@ -1,4 +1,5 @@
 import { bundles, freeTrialOrders } from './billing.js';
+import { randomUUID } from 'node:crypto';
 const row=(text,action)=>[{text,callback_data:'tools:'+action}];
 const home=row('🏠 Dashboard','home');
 export class BillingUI {
@@ -9,7 +10,8 @@ export class BillingUI {
     const a=this.b.startTrial(user),w=this.b.balance(user),trial=this.b.trial(user),invoices=this.b.invoices(user);
     const trialText=a.mode==='credits'?(trial.granted?'Free trial: '+trial.available+' of '+trial.granted+' free order alerts remaining\nTrial alerts used: '+trial.used+'\nTrial alerts reserved: '+trial.held:trial.eligible?'Connect an eligible Jumia shop to activate '+freeTrialOrders+' free order alerts.':a.trial?'The one-time free trial has already been claimed.':'Standard order-credit account.')+'\nNo automatic payment. Cancellation updates are free.\n\n':'';
     return this.t.reply(chat,'💳 Order credits\n\n'+trialText+(a.mode==='free'?'Your existing free access is preserved. No order charges apply.':'Available: '+w.available+' orders\nReserved for pending alerts: '+w.held+'\nUsed: '+w.used+' orders')+
-      '\n\nNGN 20 for 1 order\nNGN 500 for 30 orders · save NGN 100\nNGN 1,000 for 60 orders · save NGN 200\nManual bank transfer only. Credits are added after the owner confirms receipt.\n\nOne credit covers a new unique order across both channels, retries and later status updates. Old imports are not charged. Reserved credits are not completed charges.\n\n'+
+      (a.bonus?'\nExtra free credits: '+a.bonus.available+' available · '+a.bonus.held+' reserved':'')+
+      '\n\nNGN 20 for 1 order\nNGN 500 for 30 orders · save NGN 100\nNGN 1,000 for 60 orders · save NGN 200\nManual bank transfer only. Upload your payment receipt image for review. Credits are added after the owner confirms receipt.\n\nOne credit covers a new unique order across both channels, retries and later status updates. Old imports are not charged. Reserved credits are not completed charges.\n\n'+
       (invoices.length?'Recent invoices\n'+invoices.slice(0,5).map(i=>i.id.slice(0,8)+' · NGN '+i.amount+' · '+i.credits+' orders · '+i.state).join('\n'):'No invoices yet.'),[
       ...(a.mode==='credits'&&this.t.store.get('billingSettings')?.enabled?Object.entries(bundles).map(([key,b])=>this.t.choice(user,'billingBuy',key,'NGN '+b.amount+' · '+b.credits+' order'+(b.credits===1?'':'s'))):[]),
       ...(!shops.length?[row('Connect my shop','connect'),row('Try the free demo','demo')]:[]),
@@ -33,8 +35,9 @@ export class BillingUI {
     return this.t.reply(chat,'Invoice '+i.id+'\nStatus: '+i.state+'\nNGN '+i.amount+' · '+i.credits+' order credits\n'+
       (i.state==='paid'?'Payment confirmed: '+time(i.paidAt):'Bank: '+i.bank.bank+'\nAccount: '+i.bank.number+'\nName: '+i.bank.name+'\nQuote valid until: '+time(i.expires))+
       (admin?'\nSeller: '+i.user:'')+(i.reference?'\n'+(i.state==='paid'?'Submitted reference: ':'Unverified payment claim: ')+i.reference:'')+
-      '\n\n'+(i.state==='review'?'Awaiting actual bank-receipt verification. Do not pay twice.':i.state==='unpaid'?'Transfer only the invoice amount. Reporting a reference does not confirm receipt.':i.state==='paid'?'This receipt has credited your balance.':'This invoice is closed. Contact support about any unresolved payment.'),[
-      ...(!admin&&i.state==='unpaid'?[this.t.choice(user,'billingReport',id,'I have paid · submit reference'),this.t.choice(user,'billingCancel',id,'Cancel unpaid invoice')]:[]),
+      '\n\n'+(i.state==='review'?'Awaiting actual bank-receipt verification. Do not pay twice.':i.state==='unpaid'?'Transfer only the invoice amount. Upload your receipt image after paying; credits require manual approval.':i.state==='paid'?'This receipt has credited your balance.':'This invoice is closed. Contact support about any unresolved payment.'),[
+      ...(i.receipt?[this.t.choice(user,'billingProof',id,'View payment receipt image')]:[]),
+      ...(!admin&&i.state==='unpaid'?[this.t.choice(user,'billingReport',id,'I have paid · upload receipt'),this.t.choice(user,'billingCancel',id,'Cancel unpaid invoice')]:[]),
       ...(admin&&i.state==='review'?[this.t.choice(user,'billingVerify',id,'Verify received payment'),this.t.choice(user,'billingReject',id,'Reject unconfirmed payment')]:[]),
       row('My billing','billing'),...(admin?[row('Billing administration','billingAdmin')]:[]),home]);
   }
@@ -46,19 +49,49 @@ export class BillingUI {
       '\nExisting free accounts stay free.\n\n'+(s.number?'Receiving account\n'+s.bank+'\n'+s.number+'\n'+s.name:'Receiving bank details are not configured. New charges cannot be enabled yet.')+
       '\n\nConfirmed payments: NGN '+paid+'\nPayments awaiting review: '+this.t.store.db.prepare("SELECT COUNT(*) n FROM billing_invoices WHERE state='review'").get().n+
       '\nConfirm actual money received before approving. One bank reference can credit only one invoice.',[
-      row('Set receiving bank details','billingBank'),
+      row('Give extra free credits','billingGifts:0'),row('Set receiving bank details','billingBank'),
       ...(!s.enabled&&s.number?[this.t.choice(user,'billingEnable',{},'Review enabling new-seller billing')]:[]),
       ...reviews.map(i=>this.t.choice(user,'billingReview',i.id,'Review NGN '+i.amount+' · '+i.id.slice(0,8))),row('Confirmed payment receipts','billingReceipts:0'),row('Refresh','billingAdmin'),home]);
   }
-  async handle(user,chat,input,action){
+  async gifts(user,chat,offset=0){
+    if(user!==this.t.owner)throw Error('Only the bot owner can grant free credits.');
+    const vendors=new Map();
+    for(const {k}of this.t.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%' ORDER BY k").all()){
+      const shop=this.t.store.get(k),id=shop?.owner;
+      if(id&&id!==user&&(this.t.store.get('sellerMembership:'+id)||[]).includes(k)&&this.b.account(id).mode==='credits')vendors.set(id,[...(vendors.get(id)||[]),shop.name]);
+    }
+    const rows=[...vendors].sort(([a],[b])=>a.localeCompare(b));
+    return this.t.reply(chat,'Give extra free order credits\n\nThe first '+freeTrialOrders+' trial alerts are automatic for eligible new vendors. Choose a vendor below to give an additional amount. Existing free-access accounts do not need credits.'+(!rows.length?'\n\nNo metered vendor accounts are connected yet.':''),[
+      ...rows.slice(offset,offset+10).map(([id,names])=>this.t.choice(user,'billingGiftFor',{user:id,label:names.join(', ').slice(0,100)},names.join(', ').slice(0,35)+' · '+id)),
+      ...(offset?[row('Previous','billingGifts:'+Math.max(0,offset-10))]:[]),...(rows.length>offset+10?[row('Next','billingGifts:'+(offset+10))]:[]),row('Billing administration','billingAdmin'),home]);
+  }
+  async proof(user,chat,id){
+    const i=this.b.invoice(id,user,user===this.t.owner),receipt=i.receipt;
+    if(!receipt)throw Error('No receipt image was submitted for this invoice.');
+    await this.t.telegram(receipt.type==='photo'?'sendPhoto':'sendDocument',{chat_id:chat,[receipt.type==='photo'?'photo':'document']:receipt.fileId,caption:'Payment receipt · '+i.id+'\nNGN '+i.amount+' · '+i.credits+' order credits\nSeller '+i.user+'\nReceipt supplied by seller; verify against your bank statement.'});
+    return this.invoice(user,chat,id,user===this.t.owner);
+  }
+  async handle(user,chat,input,action,message){
     const flow=this.t.flows.get(user),isAction=action.startsWith('tools:billing'),isCommand=/^\/billing(?:_bank)?(?:\s|$)/.test(input);
     const isFlow=!action&&!input.startsWith('/')&&flow?.kind.startsWith('billing');
     if(!isAction&&!isCommand&&!isFlow)return false;
     const reply=(text,buttons=[row('My billing','billing'),home])=>this.t.reply(chat,text,buttons);
     if(isFlow){
-      if(flow.expires<=Date.now()){this.t.flows.delete(user);throw Error('This payment form expired. Open Billing again.');}
+      if(flow.expires<=Date.now()){this.t.flows.delete(user);this.t.store.remove('billingReceiptFlow:'+user);throw Error('This payment form expired. Open Billing again.');}
       if(flow.kind==='billingBank'){
         this.b.saveBank(user,input);this.t.flows.delete(user);await this.admin(user,chat);
+      }else if(flow.kind==='billingReceipt'){
+        const photo=message?.photo?.at(-1),doc=message?.document;
+        const image=photo||(['image/jpeg','image/png','image/webp'].includes(doc?.mime_type)?doc:undefined);
+        if(!image)throw Error('Upload a receipt screenshot as a Telegram photo, or a JPG, PNG or WebP image file.');
+        this.b.report(user,flow.id,undefined,{type:photo?'photo':'document',fileId:image.file_id,size:image.file_size,source:String(user)});
+        this.t.flows.delete(user);this.t.store.remove('billingReceiptFlow:'+user);await this.invoice(user,chat,flow.id);
+      }else if(flow.kind==='billingGiftAmount'){
+        this.b.giftTarget(user,flow.user);
+        if(!/^[1-9]\d{0,5}$/.test(input)||Number(input)>100000)throw Error('Enter a whole number from 1 to 100,000 free order credits.');
+        const credits=Number(input);this.t.flows.delete(user);
+        await reply('Give '+credits+' extra FREE order credits?\nVendor: '+flow.label+'\nTelegram ID: '+flow.user+'\nCurrent balance: '+this.b.balance(flow.user).available+'\nThis gift is additional to the vendor’s trial and paid credits.',[
+          this.t.choice(user,'billingGiftConfirm',{user:flow.user,credits,id:randomUUID()},'Confirm '+credits+' free credits'),row('Choose another vendor','billingGifts:0'),row('Billing administration','billingAdmin'),home]);
       }else if(flow.kind==='billingReport'){
         this.b.report(user,flow.id,input.trim());this.t.flows.delete(user);await this.invoice(user,chat,flow.id);
       }else if(flow.kind==='billingVerify'){
@@ -84,6 +117,7 @@ export class BillingUI {
     else if(op==='billingUsage')await this.usage(user,chat,/^\d{1,5}$/.test(key||'')?Number(key):0);
     else if(op==='billingHistory'||op==='billingReceipts')await this.history(user,chat,/^\d{1,5}$/.test(key||'')?Number(key):0,op==='billingReceipts');
     else if(op==='billingAdmin')await this.admin(user,chat);
+    else if(op==='billingGifts')await this.gifts(user,chat,/^\d{1,5}$/.test(key||'')?Number(key):0);
     else if(op==='billingBank'){
       if(user!==this.t.owner)throw Error('Only the bot owner can set receiving bank details.');
       this.t.flows.set(user,{kind:'billingBank',expires:Date.now()+600000});
@@ -95,9 +129,18 @@ export class BillingUI {
       if(op==='billingBuy'){const i=this.b.create(user,v);await this.invoice(user,chat,i.id);}
       else if(op==='billingInvoice')await this.invoice(user,chat,v);
       else if(op==='billingReview')await this.invoice(user,chat,v,true);
+      else if(op==='billingProof')await this.proof(user,chat,v);
+      else if(op==='billingGiftFor'){
+        this.b.giftTarget(user,v.user);this.t.flows.set(user,{kind:'billingGiftAmount',user:v.user,label:v.label,expires:Date.now()+600000});
+        await reply('How many extra free order credits should '+v.label+' receive?\nTelegram ID: '+v.user+'\nSend a whole number, for example 10 or 50.',[row('Choose another vendor','billingGifts:0'),row('Billing administration','billingAdmin'),home]);
+      }else if(op==='billingGiftConfirm'){
+        const result=this.b.grantGift(user,v.user,v.credits,v.id);
+        await reply(result.replayed?'This free-credit gift was already applied.':'Granted '+v.credits+' extra free order credits to vendor '+v.user+'.',[row('Give more free credits','billingGifts:0'),row('Billing administration','billingAdmin'),home]);
+      }
       else if(op==='billingReport'){
-        const i=this.b.invoice(v,user);if(i.state!=='unpaid')throw Error('This invoice is no longer awaiting a reference.');
-        this.t.flows.set(user,{kind:'billingReport',id:v,expires:Date.now()+600000});await reply('Send the bank transfer reference. This submits a claim for manual review. Credits are not added yet. Never send bank login details or an OTP.');
+        const i=this.b.invoice(v,user);if(i.state!=='unpaid')throw Error('This invoice is no longer awaiting a payment receipt.');
+        const pending={kind:'billingReceipt',id:v,expires:Date.now()+600000};this.t.flows.set(user,pending);this.t.store.set('billingReceiptFlow:'+user,pending);
+        await reply('Upload an image of your bank or OPay payment receipt (up to 10 MB). The bot owner will view it to verify your payment. You do not need to type a transaction reference.\n\nCredits are added after manual bank verification. Never upload a PIN, password or OTP.');
       }else if(op==='billingVerify'){
         const i=this.b.invoice(v,user,true);if(i.state!=='review')throw Error('Payment is not awaiting review.');
         this.t.flows.set(user,{kind:'billingVerify',id:v,expires:Date.now()+600000});await reply('Check your bank statement for NGN '+i.amount+'. Then send:\nRECEIVED_NGN BANK_TRANSACTION_REFERENCE\n\nDo not approve using the seller’s claim alone.',[row('Billing administration','billingAdmin'),home]);

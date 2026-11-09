@@ -16,7 +16,7 @@ test('Back walks the prior menus and preserves the exact order filter or page ro
 });
 test('write and verification actions cannot be replayed through Back',()=>{
   const nav=new Navigation();nav.enter('1','tools:catalog');
-  for(const action of ['tools:catalogSubmit:token','seller:confirmStock:token','seller:fulfill:token','bulk:confirm:id:token','tools:resendVerify','tools:confirmDisconnect:token']) {
+  for(const action of ['tools:catalogSubmit:token','seller:confirmStock:token','seller:fulfill:token','bulk:confirm:id:token','tools:resendVerify','tools:confirmDisconnect:token','tools:billingGiftConfirm:token','tools:billingApprove:token']) {
     assert.equal(navigationRoute(action),undefined);
     const context=nav.enter('1',action);
     assert.equal(nav.follow('1',back(nav.keyboard('1',dashboard,context))),'tools:catalog');

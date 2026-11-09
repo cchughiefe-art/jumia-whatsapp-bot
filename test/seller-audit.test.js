@@ -36,6 +36,23 @@ const owner = '100';
 
 const menuCallback=(action,messageId=70,update=1,who=user)=>({update_id:update,callback_query:{id:'callback-'+update,from:{id:who},data:action,message:{message_id:messageId,text:'Existing bot menu',chat:{id:who,type:'private'}}}});
 
+test('Telegram photo updates attach a private invoice receipt and only its owner or platform owner can view it',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const tools=h.app.sellerTools,b=tools.billing;
+  b.saveBank(owner,'Test Bank | 0123456789 | Test Owner');b.enable(owner);b.account(user);
+  h.app.store.set('billingAccount:'+user,{...b.account(user),trialEligible:false});
+  const i=b.create(user,'bundle'),upload=tools.choice(user,'billingReport',i.id,'Upload receipt')[0].callback_data;
+  await h.app.processTelegramUpdate(menuCallback(upload));
+  await h.app.processTelegramUpdate({update_id:2,message:{message_id:99,from:{id:user},chat:{id:user,type:'private'},photo:[{file_id:'telegram-receipt-file-0123456789',file_size:4000}]}});
+  assert.equal(b.invoice(i.id,user).state,'review');assert.equal(b.balance(user).available,0);
+  assert.ok(h.replies.filter(r=>r.method==='editMessageText').at(-1).body.reply_markup.inline_keyboard.flat().some(b=>b.text==='View payment receipt image'));
+  const review=tools.choice(owner,'billingReview',i.id,'Review')[0].callback_data;
+  await h.app.processTelegramUpdate(menuCallback(review,80,3,owner));
+  const proof=h.replies.filter(r=>r.method==='editMessageText').at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.text==='View payment receipt image').callback_data;
+  await h.app.processTelegramUpdate(menuCallback(proof,90,4,other));assert.equal(h.replies.filter(r=>r.method==='sendPhoto').length,0);
+  await h.app.processTelegramUpdate(menuCallback(proof,80,5,owner));
+  assert.equal(h.replies.filter(r=>r.method==='sendPhoto').length,1);assert.equal(h.replies.find(r=>r.method==='sendPhoto').body.photo,'telegram-receipt-file-0123456789');assert.equal(b.balance(user).available,0);
+});
+
 test('Telegram menu buttons edit the tapped screen and Back keeps the same message',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');
   await h.app.processTelegramUpdate(menuCallback('tools:orderMenu'));

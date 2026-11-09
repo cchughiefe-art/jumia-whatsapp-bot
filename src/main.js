@@ -1318,7 +1318,7 @@ async function processTelegramUpdateBody(incoming) {
           await orderAlertStatus(user, message.chat.id);
           continue;
         }
-        if (await sellerTools.handle(user, message.chat.id, input, callback?.data || '', callback?.id, update.update_id)) continue;
+        if (await sellerTools.handle(user, message.chat.id, input, callback?.data || '', callback?.id, update.update_id,message)) continue;
         if(callback?.data?.startsWith('bulk:')){
           if(!store.acceptMessage('telegram:'+update.update_id))continue;
           await telegram('answerCallbackQuery',{callback_query_id:callback.id}).catch(()=>{});
