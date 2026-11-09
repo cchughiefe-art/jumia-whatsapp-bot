@@ -35,6 +35,7 @@ const c = {
   businessClient: process.env.JUMIA_BUSINESS_CLIENT || 'jumia-ng', shopId: process.env.JUMIA_SHOP_ID || '',
   orderTimeZone: process.env.JUMIA_ORDER_TIMEZONE,
   pollSeconds: number('POLL_SECONDS', 30, 15, 3600), lookbackDays: number('ORDER_LOOKBACK_DAYS', 7, 1, 89),
+  autoFulfillmentWorkers: number('AUTO_FULFILLMENT_WORKERS', 4, 1, 8),
   allowPrice: process.env.ALLOW_PRICE_WRITES === 'true', allowActivation: process.env.ALLOW_ACTIVATION === 'true'
 };
 if (!c.clientId) throw new Error('JUMIA_CLIENT_ID is required');
@@ -1826,6 +1827,7 @@ async function tick() {
     service('orderUpdates',scanShipmentWatches);
     service('sellerAlerts',scanSellerAlerts);service('sellerDelivery',deliverSellerNotifications);
     service('automaticFulfilment',()=>sellerTools.autoFulfillment.tick());
+    service('automaticFulfilmentAdmin',()=>sellerTools.autoFulfillment.deliverAdminAlerts());
     service('stockWatches',scanStockWatches);service('sellerTools',()=>sellerTools.tick());
   }else service('ownerAlerts',async()=>{if(wa.online)await monitor.deliver();});
   service('photos',async()=>{if(wa.online)await deliverOrderPhotos();});

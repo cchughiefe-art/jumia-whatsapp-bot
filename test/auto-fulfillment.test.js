@@ -215,7 +215,8 @@ test('deleting a vendor removes pending administrator escalations about that ven
 test('a waiting order cannot starve later orders for the same vendor',async t=>{
   const f=fixture(t);f.enable();f.auto.observe(f.shop,f.order,f.items());
   const second={...f.order,id:oid(2),number:'SECOND'};f.auto.observe(f.shop,second,f.items());f.auto.alertSent(shopId,second.id,jid,[]);
-  await f.auto.tick();assert.equal(f.documents.length,0);await f.auto.tick();assert.equal(f.documents.length,1);assert.match(f.documents[0].caption,/SECOND/);
+  await f.auto.tick();assert.equal(f.documents.length,1);assert.match(f.documents[0].caption,/SECOND/);
+  await f.auto.tick();assert.equal(f.documents.length,1);
 });
 
 test('label attachments naming a different order item cannot be forwarded',async t=>{
@@ -240,4 +241,104 @@ test('WhatsApp sends PDFs only to an explicit verified-format destination',async
   await wa.sendDocument(Buffer.from(pdf,'base64'),'label.pdf','Order 123',jid);assert.equal(sent[0][0],jid);assert.equal(sent[0][1].mimetype,'application/pdf');
   await assert.rejects(wa.sendDocument(Buffer.from(pdf,'base64'),'label.pdf','Order 123','group@g.us'),/verified/);
   await assert.rejects(wa.sendDocument(Buffer.from('wrong'),'label.pdf','Order 123',jid),/Invalid/);
+});
+
+function workerJobs(f,count=12) {
+  f.enable();f.queued(false);const first=f.job();
+  for(let n=1;n<count;n++)f.auto.save({...first,shopId:oid(100+n%4),orderId:oid(500+n),number:'WORK-'+n,
+    owner:n===count-1?other:user,phase:'waiting'});
+  return f.auto.jobs();
+}
+
+test('concurrent workers bound active workflows, serialize each shop, share tick locks and give other sellers a turn', {timeout:5000},async t=>{
+  const f=fixture(t),jobs=workerJobs(f),started=[],activeShops=new Set();let active=0,peak=0,release,entered;
+  const gate=new Promise(resolve=>{release=resolve;}),ready=new Promise(resolve=>{entered=resolve;});
+  f.auto.step=async job=>{
+    assert.ok(!activeShops.has(job.shopId),'shop must not have concurrent workflows');
+    activeShops.add(job.shopId);started.push(job);peak=Math.max(peak,++active);
+    if(started.length===4)entered();
+    try{await gate;job.phase='done';}finally{active--;activeShops.delete(job.shopId);}
+  };
+  const running=f.auto.tick();await ready;
+  assert.equal(peak,4);assert.equal(started.length,4);assert.ok(started.some(job=>job.owner===other),'large seller must not monopolize every slot');
+  await f.auto.tick();await new AutoFulfillment(f.tools,f.auto.now).tick();assert.equal(started.length,4);
+  release();await running;
+  assert.equal(started.length,jobs.length);assert.equal(new Set(started.map(j=>j.shopId+':'+j.orderId)).size,jobs.length);
+  assert.equal(peak,4);assert.ok(f.auto.jobs().every(job=>job.phase==='done'));
+});
+
+test('worker failures back off once per pass without blocking later orders or replaying them',async t=>{
+  const f=fixture(t),jobs=workerJobs(f,8),attempts=new Map();
+  f.auto.step=async job=>{
+    const count=(attempts.get(job.orderId)||0)+1;attempts.set(job.orderId,count);
+    if(job.orderId===jobs[0].orderId&&count===1)throw Error('temporary network failure');
+    job.phase='done';
+  };
+  await f.auto.tick();assert.equal(attempts.size,8);assert.equal(f.auto.jobs().filter(j=>j.phase==='done').length,7);
+  const failed=f.store.get(f.auto.key(jobs[0].shopId,jobs[0].orderId));
+  assert.equal(failed.failures,1);assert.ok(failed.retryAt>f.auto.now());
+  await f.auto.tick();assert.equal(attempts.get(jobs[0].orderId),1);
+  f.advance(61000);await f.auto.tick();assert.equal(attempts.get(jobs[0].orderId),2);assert.ok(f.auto.jobs().every(j=>j.phase==='done'));
+});
+
+test('queued jobs are reloaded and deleted jobs cannot be resurrected by an active worker',async t=>{
+  const f=fixture(t),jobs=workerJobs(f,4),started=[];
+  f.auto=new AutoFulfillment({...f.tools,config:{...f.tools.config,autoFulfillmentWorkers:1}},f.auto.now);
+  f.auto.step=async job=>{
+    started.push(job.orderId);
+    f.store.remove(f.auto.key(jobs[1].shopId,jobs[1].orderId));
+    f.store.remove(f.auto.key(job.shopId,job.orderId));
+    throw Error('access was deleted while awaiting a response');
+  };
+  await f.auto.tick();assert.ok(!started.includes(jobs[1].orderId));assert.equal(f.auto.jobs().length,0);
+});
+
+test('shutdown stops dispatch and leaves the remaining jobs durable for restart',async t=>{
+  const f=fixture(t),jobs=workerJobs(f,6),started=[];
+  f.tools.config.autoFulfillmentWorkers=1;f.auto=new AutoFulfillment(f.tools,f.auto.now);
+  f.auto.step=async job=>{started.push(job.orderId);job.phase='done';f.tools.config.closing=true;};
+  await f.auto.tick();assert.equal(started.length,1);assert.equal(f.auto.jobs().filter(j=>j.phase==='waiting').length,5);
+  f.tools.config.closing=false;const restarted=new AutoFulfillment(f.tools,f.auto.now);
+  restarted.step=async job=>{started.push(job.orderId);job.phase='done';};await restarted.tick();
+  assert.equal(started.length,jobs.length);assert.ok(restarted.jobs().every(j=>j.phase==='done'));
+});
+
+test('a queued order paused while an earlier order finishes is stopped before any fulfilment request',async t=>{
+  const f=fixture(t);f.enable();f.queued(false);
+  const second={...f.order,id:oid(2),number:'SECOND'};f.auto.observe(f.shop,second,f.items());f.auto.alertSent(shopId,second.id,jid,[]);
+  const send=f.tools.wa.sendDocument;
+  f.tools.wa.sendDocument=async(...args)=>{await send(...args);f.store.set('autoFulfillment:'+shopId,{...f.store.get('autoFulfillment:'+shopId),enabled:false});};
+  await f.auto.tick();assert.equal(f.documents.length,1);assert.equal(count(f,'/orders/pack'),1);
+  assert.equal(f.store.get(f.auto.key(shopId,second.id)).phase,'cancelled');
+});
+
+test('admin WhatsApp errors can deliver during a busy worker pass without overlapping duplicate sends',{timeout:5000},async t=>{
+  const f=fixture(t);f.enable();f.queued(false);f.auto.review(f.job(),'Hub unavailable');
+  const second={...f.order,id:oid(2)};f.auto.observe(f.shop,second,f.items());
+  let releaseWorker,workerEntered,releaseAdmin,adminEntered;
+  const workerGate=new Promise(resolve=>{releaseWorker=resolve;}),workerReady=new Promise(resolve=>{workerEntered=resolve;});
+  const adminGate=new Promise(resolve=>{releaseAdmin=resolve;}),adminReady=new Promise(resolve=>{adminEntered=resolve;});
+  f.auto.step=async job=>{workerEntered();await workerGate;job.phase='done';};
+  f.tools.wa.send=async(text,to)=>{f.adminMessages.push({text,to});adminEntered();await adminGate;};
+  const tick=f.auto.tick();await workerReady;
+  const delivery=f.auto.deliverAdminAlerts();await adminReady;
+  await new AutoFulfillment(f.tools,f.auto.now).deliverAdminAlerts();assert.equal(f.adminMessages.length,1);
+  releaseAdmin();await delivery;assert.equal(f.auto.running,true);assert.equal(f.adminMessages[0].to,'2348098765432@s.whatsapp.net');
+  releaseWorker();await tick;assert.equal(f.adminMessages.length,1);
+});
+
+test('deletion during an API read or accepted document cannot recreate workflows or cached PDFs',async t=>{
+  for(const stage of ['read','label']){
+    const f=fixture(t);f.enable();f.queued(false);
+    if(stage==='read'){
+      const items=f.api.items;
+      f.api.items=async()=>{const result=await items();eraseSeller(f.store,user);return result;};
+    }else{
+      const send=f.tools.wa.sendDocument;
+      f.tools.wa.sendDocument=async(...args)=>{await send(...args);eraseSeller(f.store,user);};
+    }
+    await f.auto.tick();assert.equal(f.job(),undefined);assert.equal(f.store.get('sellerShop:'+shopId),undefined);
+    assert.equal(f.store.get('autoLabels:'+shopId+':'+f.order.id),undefined);
+    assert.equal(f.documents.length,stage==='read'?0:1);assert.equal(count(f,'/orders/pack'),stage==='read'?0:1);
+  }
 });

@@ -6,11 +6,21 @@ const button = (text, action) => [{text, callback_data:'tools:'+action}];
 const home = button('🏠 Dashboard','home');
 const hash = value => createHash('sha256').update(value).digest('hex');
 const terminal = new Set(['done','review','cancelled']);
+// All instances using the same live Store share the tick guard. The application
+// still runs one database-lease holder; these are bounded asynchronous workers.
+const workerStates = new WeakMap();
 
 // One persisted workflow per shop/order. Mutation attempts are saved BEFORE
 // calling Jumia. An uncertain pack/RTS is reconciled by reads, never replayed.
 export class AutoFulfillment {
-  constructor(tools, now = () => Date.now()) { this.t=tools; this.store=tools.store; this.now=now; this.recoverAdminAlerts(); }
+  constructor(tools, now = () => Date.now()) {
+    this.t=tools; this.store=tools.store; this.now=now;
+    if(!workerStates.has(this.store))workerStates.set(this.store,{running:false,offset:0});
+    this.workers=workerStates.get(this.store);
+    const configured=tools.config?.autoFulfillmentWorkers;
+    this.concurrency=Number.isInteger(configured)&&configured>=1&&configured<=8?configured:4;
+    this.recoverAdminAlerts();
+  }
   labelsKey(job) { return 'autoLabels:'+job.shopId+':'+job.orderId; }
   key(shopId,orderId) { return 'autoJob:'+shopId+':'+orderId; }
   destination(shop) { return this.store.get('sellerAlert:account:'+shop.owner)?.jid || this.store.get('sellerAlert:'+shop.id)?.jid; }
@@ -192,10 +202,12 @@ export class AutoFulfillment {
     }
   }
   async deliverAdminAlerts() {
-    if(!this.t.wa?.online)return;
+    if(!this.t.wa?.online||this.workers.adminRunning)return;
     const jid=this.store.get('sellerAlert:account:'+this.t.owner)?.jid||
       (/^\d{8,16}$/.test(this.t.config?.ownerPhone||'')?this.t.config.ownerPhone+'@s.whatsapp.net':undefined);
     if(!/^\d{8,16}@s\.whatsapp\.net$/.test(jid||''))return;
+    this.workers.adminRunning=true;
+    try{
     let count=0;
     for(const {k}of this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'autoAdminNotice:%' ORDER BY k").all()){
       const notice=this.store.get(k);
@@ -204,6 +216,7 @@ export class AutoFulfillment {
       try{await this.t.wa.send(notice.text,jid);this.store.set(k,{...notice,state:'sent',sentAt:this.now()});}
       catch{const attempts=notice.attempts+1;this.store.set(k,{...notice,attempts,retryAt:this.now()+Math.min(300000,30000*2**Math.min(attempts,4))});}
     }
+    }finally{this.workers.adminRunning=false;}
   }
   review(job,issue) {
     const stage=job.phase;
@@ -228,14 +241,16 @@ export class AutoFulfillment {
       if(this.now()-job.created>300000&&!job.waitAlerted){job.waitAlerted=true;this.save(job);this.notifyAdmin(job,'The vendor order alert or product images are still waiting for WhatsApp acceptance.','retry');}
       return;
     }
-    let items=await this.items(api,job.orderId,job.shopId);
+    const read=async()=>{const items=await this.items(api,job.orderId,job.shopId);this.access(job);return items;};
+    let items=await read();
     if(items.length!==job.ids.length||items.some(i=>!job.ids.includes(i.id)||!['PENDING','READY_TO_SHIP'].includes(i.status)||String(i.shipmentType).toLowerCase()!=='dropshipping'))return this.review(job,'The order changed, was cancelled, or contains items requiring manual fulfilment.');
     if(job.phase==='waiting'){
       if(items.some(i=>i.status!=='PENDING'||i.trackingNumber))return this.review(job,'This order was already packed or updated outside this workflow.');
-      if(!(await this.providers(api,items)).some(h=>h.id===config.hub.id))return this.review(job,'Your saved hub is unavailable for this order or needs a manual tracking code. Choose a hub manually.');
+      const providers=await this.providers(api,items);this.access(job);
+      if(!providers.some(h=>h.id===config.hub.id))return this.review(job,'Your saved hub is unavailable for this order or needs a manual tracking code. Choose a hub manually.');
       this.access(job);job.phase='pack-attempted';job.attemptedAt=this.now();this.save(job);
       try{await api.request('/orders/pack',{method:'POST',body:{orderItems:job.ids.map(id=>({id,shipmentProviderId:config.hub.id}))}});}catch{/* Outcome resolved by readback only. */}
-      items=await this.items(api,job.orderId,job.shopId);
+      items=await read();
     }
     if(items.some(i=>!['PENDING','READY_TO_SHIP'].includes(i.status)))return this.review(job,'Order status changed during packing. Inspect it before any further action.');
     if(job.phase==='pack-attempted'){
@@ -247,7 +262,7 @@ export class AutoFulfillment {
       const pending=items.filter(i=>i.status==='PENDING');
       this.access(job);job.phase='ready-attempted';job.attemptedAt=this.now();this.save(job);
       if(pending.length)try{await api.request('/orders/ready-to-ship',{method:'POST',body:{orderItemIds:pending.map(i=>i.id)}});}catch{/* Never repeat an uncertain mutation. */}
-      items=await this.items(api,job.orderId,job.shopId);
+      items=await read();
     }
     if(job.phase==='ready-attempted'){
       if(!items.every(i=>i.status==='READY_TO_SHIP'&&i.trackingNumber)){
@@ -261,6 +276,7 @@ export class AutoFulfillment {
       if(!job.labels){
         this.access(job);
         const result=await api.request('/orders/print-labels',{method:'POST',body:{orderItemIds:job.ids}}),labels=result.success?.labels;
+        this.access(job);
         const tracking=[...new Set(items.map(i=>i.trackingNumber))];
         if(!Array.isArray(labels)||tracking.some(n=>!labels.some(l=>l.trackingNumber===n)))throw Error('Jumia has not returned all package labels yet.');
         if(labels.reduce((n,l)=>n+(typeof l.label==='string'?l.label.length:0),0)>32000000)throw Error('Shipping labels exceed the delivery size limit. Download them individually from Orders.');
@@ -275,30 +291,72 @@ export class AutoFulfillment {
       for(const label of job.labels){
         if(label.sent)continue;
         this.access(job);
-        const fresh=await this.items(api,job.orderId,job.shopId);
+        const fresh=await read();
         if(fresh.length!==job.ids.length||fresh.some(i=>!job.ids.includes(i.id)||i.status!=='READY_TO_SHIP')||!fresh.some(i=>i.trackingNumber===label.tracking))return this.review(job,'Order or package status changed before sending the label.');
         this.access(job);
         const cached=this.store.get(this.labelsKey(job))?.find(l=>l.tracking===label.tracking);
         if(!cached?.pdf)throw Error('Saved label is unavailable. Open Orders to download it manually.');
         await this.t.wa.sendDocument(Buffer.from(cached.pdf,'base64'),String(label.tracking).replace(/[^a-z0-9_-]/gi,'').slice(0,80)+'-shipping-label.pdf',shop.name+'\nOrder '+job.number+' · Ready to Ship\nHub: '+config.hub.name+'\nTracking: '+label.tracking+'\nPack the goods and take them to this hub.',job.jid);
+        this.access(job);
         this.store.transaction(()=>{label.sent=true;this.save(job);const remaining=(this.store.get(this.labelsKey(job))||[]).filter(l=>l.tracking!==label.tracking);if(remaining.length)this.store.set(this.labelsKey(job),remaining);else this.store.remove(this.labelsKey(job));});
       }
       job.phase='done';delete job.labels;this.store.remove(this.labelsKey(job));this.save(job);this.t.record(job.owner,job.shopId,'Automatic Ready to Ship and WhatsApp labels',job.number);
     }
   }
-  async tick() {
-    if(this.running)return;this.running=true;
+  async attempt(snapshot) {
+    // Re-read immediately before dispatch: another worker may have yielded to
+    // deletion, a pause, a new destination or a photo-failure review.
+    const key=this.key(snapshot.shopId,snapshot.orderId),job=this.store.get(key);
+    if(!job||job.owner!==snapshot.owner||job.revision!==snapshot.revision||terminal.has(job.phase)||job.retryAt>this.now())return;
+    const exists=()=>{const current=this.store.get(key);return current?.owner===job.owner&&current.revision===job.revision;};
     try{
-      const jobs=this.jobs().filter(j=>!terminal.has(j.phase)&&(!j.retryAt||j.retryAt<=this.now())),seen=new Set();
-      const start=jobs.length?(this.offset||0)%jobs.length:0,ordered=[...jobs.slice(start),...jobs.slice(0,start)];
-      for(const job of ordered.slice(0,10)){
-        if(seen.has(job.owner))continue;seen.add(job.owner);
-        try{await this.step(job);job.failures=0;delete job.retryAt;this.save(job);}
-        catch{job.failures=(job.failures||0)+1;job.retryAt=this.now()+Math.min(300000,30000*2**Math.min(job.failures,4));this.save(job);
-          if(job.failures===5)this.notifyAdmin(job,'Jumia or WhatsApp could not complete the saved step after repeated attempts. Recovery will check it again.','retry');}
+      await this.step(job);
+      if(exists()){job.failures=0;delete job.retryAt;this.save(job);}
+    }catch{
+      if(!exists())return; // Do not resurrect a deleted vendor's work.
+      job.failures=(job.failures||0)+1;job.retryAt=this.now()+Math.min(300000,30000*2**Math.min(job.failures,4));this.save(job);
+      if(job.failures===5)this.notifyAdmin(job,'Jumia or WhatsApp could not complete the saved step after repeated attempts. Recovery will check it again.','retry');
+    }
+  }
+  async tick() {
+    if(this.workers.running)return;
+    this.workers.running=true;this.running=true;
+    try{
+      const byOwner=new Map();
+      for(const job of this.jobs())if(!terminal.has(job.phase)&&(!job.retryAt||job.retryAt<=this.now())){
+        if(!byOwner.has(job.owner))byOwner.set(job.owner,[]);
+        byOwner.get(job.owner).push(job);
       }
-      this.offset=start+1;
-      await this.deliverAdminAlerts();
-    }finally{this.running=false;}
+      const owners=[...byOwner.keys()],active=new Set(),shops=new Set();
+      let cursor=owners.length?this.workers.offset%owners.length:0,failure;
+      const take=()=>{
+        for(let n=0;n<owners.length;n++){
+          const index=(cursor+n)%owners.length,queue=byOwner.get(owners[index]);
+          const next=queue.findIndex(job=>!shops.has(job.shopId));
+          if(next<0)continue;
+          cursor=(index+1)%owners.length;
+          return queue.splice(next,1)[0];
+        }
+      };
+      // Drain this snapshot without a poll-period sleep between orders. Keep
+      // only concurrency promises/PDFs live, interleave sellers, and allow one
+      // workflow per shop. Existing Jumia credential-level pacing still applies.
+      while(true){
+        if(!failure&&!this.t.config?.closing&&!this.t.config?.signal?.aborted){
+          while(active.size<this.concurrency){
+            const job=take();if(!job)break;
+            shops.add(job.shopId);
+            const work=Promise.resolve().then(()=>this.attempt(job)).catch(error=>{failure ||= error;})
+              .finally(()=>{shops.delete(job.shopId);active.delete(work);});
+            active.add(work);
+          }
+        }
+        if(!active.size)break;
+        await Promise.race(active);
+      }
+      this.workers.offset++;
+      if(failure)throw failure;
+      if(!this.t.config?.closing&&!this.t.config?.signal?.aborted)await this.deliverAdminAlerts();
+    }finally{this.workers.running=false;this.running=false;}
   }
 }

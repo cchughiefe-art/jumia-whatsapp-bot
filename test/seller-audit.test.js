@@ -617,6 +617,186 @@ function item(shop = shopA, extra = {}) {
 
 function textReplies(h) { return h.replies.filter(entry => entry.method === 'sendMessage').map(entry => entry.body.text).join('\n'); }
 
+// Ten-shop simulations run the actual discovery, billing, durable queues and
+// fulfilment code. All external services are replaced; no live credentials,
+// messages or store mutations are used. Fast scenarios disable request sleeps;
+// the pacing scenario below deliberately retains the production limiter.
+function tenShopSimulation(t, { perShop = 1, realLimiter = false, automatic = false, credits = false } = {}) {
+  const h = harness(t, realLimiter), { store, sellerTools, wa } = h.app;
+  const jid = '2348111111111@s.whatsapp.net', shops = [], orders = [], documents = [], events = [];
+  const started = Date.now() - 2000, uuid = n => n.toString(16).padStart(8, '0') + '-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const state = { brokenOrder: null, unavailableHub: null };
+  for (let s = 0; s < 10; s++) {
+    const shop = { id: uuid(s + 1), name: 'Simulation shop ' + (s + 1), hub: uuid(100 + s) };
+    shops.push(shop); h.connect(shop.id, shop.name);
+    store.set('sellerAlert:' + shop.id, { jid, cursor: started });
+    store.set('dropoff:' + shop.id, { id: shop.hub, name: 'Hub ' + (s + 1) });
+    if (automatic) store.set('autoFulfillment:' + shop.id, { owner: user, credentialKey: 'sellerCredential:' + user, jid,
+      hub: { id: shop.hub, name: 'Hub ' + (s + 1) }, enabled: true, enabledAt: started, revision: 'simulation-' + s });
+    for (let o = 0; o < perShop; o++) {
+      const n = s * perShop + o;
+      orders.push({ id: uuid(1000 + n), number: 'SIM-' + (s + 1) + '-' + (o + 1), shop,
+        createdAt: new Date(started + 1000).toISOString(), item: item(shop.id, { id: uuid(100000 + n),
+          product: { name: 'Product ' + n, sellerSku: 'SKU-' + n, imageUrl: 'https://ng.jumia.is/simulation-' + n + '.jpg' } }) });
+    }
+  }
+  store.set('sellerAlert:account:' + user, { jid, cursor: started });
+  if (credits) {
+    store.set('billingAccount:' + user, { mode: 'credits', trialEligible: false, createdAt: started });
+    sellerTools.billing.grantGift(owner, user, orders.length, randomUUID());
+  } else sellerTools.billing.grantFreePilot(owner, user);
+  wa.sendDocument = async (bytes, name, caption, to) => { documents.push({ bytes, name, caption, to }); events.push({ type: 'label', caption }); };
+  const sendPhoto = wa.sendPhoto.bind(wa);
+  wa.sendPhoto = async (...args) => { await sendPhoto(...args); events.push({ type: 'photo', photo: args[0] }); };
+  h.setHandler((url, options) => {
+    if (url.pathname === '/shops') return Response.json({ shops: [] });
+    if (url.pathname === '/orders') {
+      const candidates = orders.filter(o => o.shop.id === url.searchParams.get('shopId') &&
+        (!url.searchParams.has('status') || o.item.status === url.searchParams.get('status')));
+      const offset = Number(url.searchParams.get('token') || 0), size = Number(url.searchParams.get('size') || 25);
+      return Response.json({ orders: candidates.slice(offset, offset + size).map(o => ({ id: o.id, number: o.number,
+        shopIds: [o.shop.id], createdAt: o.createdAt, status: o.item.status })),
+        ...(offset + size < candidates.length ? { nextToken: String(offset + size) } : {}) });
+    }
+    if (url.pathname === '/orders/items') {
+      const order = orders.find(o => o.id === url.searchParams.get('orderId'));
+      assert.ok(order, 'lookup refers to a simulated order');
+      assert.equal(url.searchParams.get('shopId'), order.shop.id, 'item lookup stays within the selected shop');
+      if (state.brokenOrder === order.id) return Response.json({}, { status: 400 });
+      return Response.json({ orderId: order.id, items: [order.item] });
+    }
+    if (url.pathname === '/orders/shipment-providers') {
+      const ids = url.searchParams.getAll('orderItemId');
+      return Response.json({ orderItems: ids.map(id => {
+        const order = orders.find(o => o.item.id === id); assert.ok(order);
+        return { id, shipmentProviders: state.unavailableHub === order.shop.id ? [] : [{ id: order.shop.hub, name: 'Saved hub' }] };
+      }) });
+    }
+    const body = JSON.parse(options.body || '{}');
+    const ids = body.orderItemIds || body.orderItems?.map(i => i.id) || [];
+    const matching = orders.filter(o => ids.includes(o.item.id));
+    assert.equal(matching.length, 1, 'each write/label contains only its own order');
+    const order = matching[0];
+    if (url.pathname === '/orders/pack') {
+      assert.equal(body.orderItems[0].shipmentProviderId, order.shop.hub, 'saved hub belongs to the correct shop');
+      assert.ok(events.some(e => e.type === 'photo' && e.photo === order.item.product.imageUrl), 'photo accepted before packing');
+      order.item.trackingNumber = 'TRACK-' + order.number; order.item.shipmentProviderId = order.shop.hub;
+      events.push({ type: 'pack', id: order.id }); return Response.json({ success: {} });
+    }
+    if (url.pathname === '/orders/ready-to-ship') { order.item.status = 'READY_TO_SHIP'; return Response.json({ success: {} }); }
+    if (url.pathname === '/orders/print-labels') return Response.json({ success: { labels: [{ trackingNumber: order.item.trackingNumber,
+      orderItemIds: [order.item.id], label: Buffer.from('%PDF-1.4\n' + order.number).toString('base64') }] } });
+    throw Error('Unexpected simulation endpoint ' + url.pathname);
+  });
+  const details = () => h.sent.filter(m => m.text?.startsWith('New Jumia order'));
+  const telegramDetails = () => h.replies.filter(m => m.method === 'sendMessage' && m.body.text?.startsWith('New Jumia order'));
+  async function drainAlerts() {
+    for (let n = 0; n < Math.ceil(orders.length / 10) + 5; n++) {
+      await h.app.deliverSellerNotifications(); await h.app.deliverTelegramReplies(); await h.app.deliverOrderPhotos();
+      if (!store.notificationStats().pending && !store.pendingReplies().length && !(store.get('whatsappPhotoQueue') || []).length) return;
+    }
+    assert.fail('Simulation alert queues did not drain');
+  }
+  return { h, store, sellerTools, jid, shops, orders, documents, events, state, details, telegramDetails, drainAlerts };
+}
+
+test('ten-shop simulation: 100 simultaneous orders retain exact shop, hub, PDF and shared billing without replay', async t => {
+  const start = performance.now(), f = tenShopSimulation(t, { perShop: 10, automatic: true, credits: true });
+  assert.equal((await f.sellerTools.shops(user)).length, 10);
+  await f.h.app.scanSellerAlerts(); await f.drainAlerts();
+  assert.equal(f.details().length, 100); assert.equal(f.telegramDetails().length, 100);
+  assert.equal(f.h.sent.filter(m => m.photo).length, 100);
+  assert.equal(f.sellerTools.billing.balance(user).used, 100); assert.equal(f.sellerTools.billing.balance(user).available, 0);
+  for (const order of f.orders) {
+    const notice = f.details().filter(m => m.text.includes('\nOrder ' + order.number + '\n'));
+    assert.equal(notice.length, 1); assert.ok(notice[0].text.includes(order.shop.name)); assert.equal(notice[0].jid, f.jid);
+  }
+  let ticks = 0, active = 0, peak = 0;
+  const activeShops = new Set(), automatic = f.sellerTools.autoFulfillment, step = automatic.step.bind(automatic);
+  automatic.step = async job => {
+    assert.ok(!activeShops.has(job.shopId), 'one active workflow per shop');
+    activeShops.add(job.shopId); active++; peak = Math.max(peak, active);
+    try { await step(job); } finally { active--; activeShops.delete(job.shopId); }
+  };
+  while (f.sellerTools.autoFulfillment.jobs().some(j => j.phase !== 'done') && ticks < 110) {
+    await automatic.tick(); ticks++;
+  }
+  assert.equal(ticks, 1); assert.equal(peak, 4); assert.equal(f.documents.length, 100);
+  for (const order of f.orders) {
+    const doc = f.documents.find(d => d.bytes.toString() === '%PDF-1.4\n' + order.number);
+    assert.ok(doc); assert.equal(doc.to, f.jid); assert.ok(doc.caption.startsWith(order.shop.name + '\nOrder ' + order.number + ' ·'));
+    assert.ok(doc.caption.includes('Hub: Hub ' + (f.shops.indexOf(order.shop) + 1)));
+  }
+  await f.h.app.scanSellerAlerts(); await f.drainAlerts(); await f.sellerTools.autoFulfillment.tick();
+  assert.equal(f.details().length, 100); assert.equal(f.documents.length, 100);
+  assert.equal(f.h.calls.filter(c => c.url.pathname === '/orders/pack').length, 100);
+  assert.equal(f.h.calls.filter(c => c.url.pathname === '/orders/ready-to-ship').length, 100);
+  assert.equal(f.sellerTools.billing.balance(user).used, 100);
+  t.diagnostic(JSON.stringify({ scenario: '100-order burst', shops: 10, detailsPerChannel: 100, photos: 100, labels: 100,
+    fulfilmentTicks: ticks, peakWorkers: peak, defaultSchedulerWaitSeconds: (ticks - 1) * 30, localElapsedMs: Math.round(performance.now() - start), mockedNetwork: true }));
+});
+
+test('ten-shop simulation: 1000 paginated orders drain both alert channels without lost or duplicated orders', async t => {
+  const start = performance.now(), f = tenShopSimulation(t, { perShop: 100 });
+  await f.h.app.scanSellerAlerts(); await f.drainAlerts();
+  assert.equal(f.details().length, 1000); assert.equal(f.telegramDetails().length, 1000);
+  assert.equal(f.h.sent.filter(m => m.photo).length, 1000);
+  assert.equal(new Set(f.details().map(m => m.text.match(/\nOrder (SIM-[\d-]+)/)[1])).size, 1000);
+  await f.h.app.scanSellerAlerts(); await f.drainAlerts();
+  assert.equal(f.details().length, 1000); assert.equal(f.telegramDetails().length, 1000);
+  assert.equal(f.sellerTools.billing.balance(user).used, 0);
+  assert.ok(f.h.calls.some(c => c.url.searchParams.has('token')), 'exercise actual API pagination');
+  t.diagnostic(JSON.stringify({ scenario: '1000-order paginated alerts', shops: 10, detailsPerChannel: 1000,
+    photos: 1000, localElapsedMs: Math.round(performance.now() - start), mockedNetwork: true }));
+});
+
+test('ten-shop simulation: WhatsApp outage and one unavailable hub recover independently with errors routed to admin', async t => {
+  const f = tenShopSimulation(t, { automatic: true }); f.h.app.wa.online = false;
+  await f.h.app.scanSellerAlerts(); await f.h.app.deliverTelegramReplies();
+  assert.equal(f.telegramDetails().length, 10); assert.equal(f.details().length, 0); assert.equal(f.store.notificationStats().pending, 10);
+  await f.sellerTools.autoFulfillment.tick(); assert.equal(f.documents.length, 0);
+  f.state.unavailableHub = f.shops[0].id; f.h.app.wa.online = true; await f.drainAlerts();
+  for (let n = 0; n < 15; n++) await f.sellerTools.autoFulfillment.tick();
+  assert.equal(f.details().length, 10); assert.equal(f.documents.length, 9);
+  assert.equal(f.sellerTools.autoFulfillment.jobs().filter(j => j.phase === 'review').length, 1);
+  assert.equal(f.h.calls.filter(c => c.url.pathname === '/orders/pack').length, 9);
+  const notice = f.h.sent.filter(m => m.text?.startsWith('Automatic fulfilment needs attention'));
+  assert.equal(notice.length, 1); assert.equal(notice[0].jid, '2348000000000@s.whatsapp.net');
+  const admin = f.store.get('supportNotice:auto:' + f.shops[0].id + ':' + f.orders[0].id);
+  assert.equal(admin.user, owner); assert.equal(admin.sourceOwner, user);
+  await f.h.app.scanSellerAlerts(); await f.drainAlerts(); assert.equal(f.details().length, 10);
+});
+
+test('ten-shop simulation: a failed item lookup does not hide the other nine shops; cancellations reach both channels once', async t => {
+  const f = tenShopSimulation(t); f.state.brokenOrder = f.orders[0].id;
+  await f.h.app.scanSellerAlerts(); await f.drainAlerts(); assert.equal(f.details().length, 9);
+  assert.ok(f.store.get('sellerOrderScan:' + f.shops[0].id).failures > 0);
+  f.state.brokenOrder = null; await f.h.app.scanSellerAlerts(); await f.drainAlerts(); assert.equal(f.details().length, 10);
+  for (const order of f.orders) order.item.status = 'CANCELED';
+  await f.h.app.cancellationAlerts.scan(); await f.drainAlerts();
+  const cancelledWA = () => f.h.sent.filter(m => m.text?.includes(' was cancelled.'));
+  const cancelledTG = () => f.h.replies.filter(m => m.body?.text?.includes(' was cancelled.'));
+  assert.equal(cancelledWA().length, 10); assert.equal(cancelledTG().length, 10);
+  for (const order of f.orders) assert.ok(cancelledWA().some(m => m.text.includes(order.shop.name) && m.text.includes('Order ' + order.number + ' was cancelled.')));
+  await f.h.app.cancellationAlerts.scan(); await f.drainAlerts();
+  assert.equal(cancelledWA().length, 10); assert.equal(cancelledTG().length, 10); assert.equal(f.sellerTools.billing.balance(user).used, 0);
+});
+
+test('ten-shop simulation: production request pacing is shared across all ten shops', async t => {
+  const f = tenShopSimulation(t, { realLimiter: true }), requested = [];
+  const client = f.h.app.sellerShopApi(f.store.get('sellerShop:' + f.shops[0].id));
+  // Keep real authorization, token storage and request pacing, but return only
+  // ten empty mocked reads to measure the shared limiter without remote calls.
+  f.h.setHandler(url => { requested.push(Date.now()); assert.equal(url.pathname, '/shops'); return Response.json({ shops: [] }); });
+  const start = performance.now();
+  await Promise.all(f.shops.map(shop => f.h.app.sellerShopApi(f.store.get('sellerShop:' + shop.id)).request('/shops')));
+  assert.equal(requested.length, 10);
+  for (let n = 1; n < requested.length; n++) assert.ok(requested[n] - requested[n - 1] >= 300, 'shared limiter spaces requests');
+  assert.ok(client);
+  t.diagnostic(JSON.stringify({ scenario: 'shared production limiter', shops: 10, requests: 10,
+    elapsedMs: Math.round(performance.now() - start), minimumGapMs: Math.min(...requested.slice(1).map((at, n) => at - requested[n])), mockedNetwork: true }));
+});
+
 // The VM loads the actual main.js handlers and uses the actual encrypted SQLite Store.
 // Only Telegram, WhatsApp, Jumia network calls and the service startup are replaced.
 test('seller Dashboard and /menu route to seller shops without exposing legacy owner controls', async t => {
