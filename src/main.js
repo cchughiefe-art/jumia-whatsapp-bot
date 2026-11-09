@@ -92,7 +92,7 @@ async function telegram(method, body) {
 }
 
 const telegramProfile = {
-  description: 'Manage your Jumia shop from Telegram.\n\n• Order alerts on Telegram and linked WhatsApp\n• Cancellation updates for notified orders\n• Pending, Ready to Ship, Shipped and other filters\n• Packing, shipping labels, stock and product tools\n• Multiple shops and staff access\n\n20 free order alerts for eligible new vendors.\nThen ₦20/order, ₦500/30 orders or ₦1,000/60 orders. Manual payments only.\n\nIndependent tool, not an official Jumia service. Tap Start to connect or try the demo.',
+  description: 'Manage your Jumia shop from Telegram.\n\n• Order alerts on Telegram and linked WhatsApp\n• Automatic status and cancellation updates\n• Pending, Ready to Ship, Shipped and other filters\n• Packing, shipping labels, stock and product tools\n• Multiple shops and staff access\n\n20 free order alerts for eligible new vendors.\nThen ₦20/order, ₦500/30 orders or ₦1,000/60 orders. Manual payments only.\n\nIndependent tool, not an official Jumia service. Tap Start to connect or try the demo.',
   short_description: 'Jumia seller tools: Telegram & WhatsApp order alerts, shipping labels, stock and products. Try 20 free order alerts.'
 };
 async function configureTelegramProfile() {
@@ -158,6 +158,7 @@ async function deliverTelegramReplies() {
             store.replyDone(row.id);sellerTools.billing.finish(billing);
           });
           operations.success('telegramDelivery');if(/^(New|Recovered) Jumia order/.test(row.body.text))console.log('Telegram order alert accepted');
+          if(/^(❌ Jumia order cancellation|Jumia order update)/.test(row.body.text))console.log('Telegram order-status update accepted');
         }
         catch(error){store.replyFailed(row.id,error.status);sellerTools.billing.releaseIfTerminal('telegram:'+row.id);operations.fail('telegramDelivery',error);}
       })));
@@ -897,7 +898,8 @@ async function scanSellerAlerts() {
         store.set(key, { ...setting, gapWarned: true });
       }
       const start = Math.max((discovery.cursor || end - 89 * 86400000) - 120000, end - 89 * 86400000);
-      const reconcile = discovery.recoveryVersion !== 3 || !discovery.reconciledAt || end - discovery.reconciledAt >= 300000;
+      const upgrade=discovery.recoveryVersion!==4;
+      const reconcile = upgrade || !discovery.reconciledAt || end - discovery.reconciledAt >= 300000;
       // The API's default today query is independent of incremental date cursors.
       const queries = [{ size: 25, sort: 'DESC', status: 'PENDING' },
         { size: 25, sort: 'DESC', status: 'READY_TO_SHIP' },
@@ -908,26 +910,33 @@ async function scanSellerAlerts() {
         queries.unshift({ size: 25, sort: 'DESC', createdAfter: apiDate(end - 7 * 86400000), createdBefore: apiDate(end) });
         if (discovery.cursor) for (const status of ['PENDING', 'READY_TO_SHIP'])
           queries.push({ size: 25, sort: 'ASC', status, updatedAfter: apiDate(end - 89 * 86400000), updatedBefore: apiDate(end) });
+        // Once on upgrade, reconcile every status, including cancellations
+        // older than the last seven days and already past the saved cursor.
+        if(upgrade&&discovery.cursor)queries.push({size:25,sort:'ASC',updatedAfter:apiDate(end-89*86400000),updatedBefore:apiDate(end)});
       }
+      const checkedOrders=new Set();
       for (const query of queries) {
       try { for await (const page of client.orders(query)) {
         for (const order of page) {
           try {
-            if (!orderMightBelong(order,id) || !orderIdPattern.test(order.id)) continue;
+            if (!orderMightBelong(order,id) || !orderIdPattern.test(order.id)||checkedOrders.has(order.id)) continue;
+            checkedOrders.add(order.id);
             diagnostic.checked++;
             const seen = 'sellerAlertSent:' + id + ':' + order.id;
             const telegramSeen = 'sellerOrderTelegram:' + id + ':' + order.id;
-            if (store.get(telegramSeen) && (!jid || store.get(seen))) continue;
             const { items } = await client.items(order.id);
             if (!Array.isArray(items) || !items.length || items.some(item => item.shopId?.toLowerCase() !== id)) {
               throw new Error('Order items not ready or shop mismatch');
             }
             const currentShop = store.get('sellerShop:' + id);
             if (currentShop?.owner !== shop.owner) throw Error('Shop ownership changed during discovery');
+            const observation=observeShipment(store,shop,order.id,order.number||order.id,items);
             const statuses = [...new Set(items.map(item => String(item.status || '').toUpperCase().replaceAll('-', '_')).filter(Boolean))];
             const active = statuses.some(status => ['PENDING', 'READY_TO_SHIP'].includes(status));
-            const created = Date.parse(order.createdAt);
-            if (!active && (!Number.isFinite(created) || created < (setting.enabledAt || discovery.startedAt || end))) continue;
+            if(!active||store.get('shipmentEvent:'+id+':'+order.id+':'+observation.sequence)?.owner===shop.owner){
+              store.set(telegramSeen,true);if(jid)store.set(seen,true);continue;
+            }
+            if (store.get(telegramSeen) && (!jid || store.get(seen))) continue;
             const lines = items.map(item => [item.product?.name || 'Unnamed item', item.product?.variation,
               item.product?.sellerSku, item.quantity == null ? null : 'Qty ' + item.quantity,
               itemMoney(item)].filter(Boolean).join(' · '));
@@ -968,7 +977,7 @@ async function scanSellerAlerts() {
       }
       const latest = store.get(key);
       if (!failed) {
-        store.set(discoveryKey, { cursor: end, startedAt: discovery.startedAt || end, reconciledAt: reconcile ? end : discovery.reconciledAt, recoveryVersion: 3 });
+        store.set(discoveryKey, { cursor: end, startedAt: discovery.startedAt || end, reconciledAt: reconcile ? end : discovery.reconciledAt, recoveryVersion: 4 });
         if (latest?.jid === jid) store.set(key, { ...latest, cursor: end, enabledAt: setting.enabledAt || setting.cursor || end });
       }
     } catch (error) { scanFailed = true; diagnostic.failures++; diagnostic.code = failureCode(error); operations.fail('sellerOrderScan', error); console.error('Connected seller order alert scan deferred', failureCode(error)); }
@@ -995,9 +1004,14 @@ async function deliverSellerNotifications() {
   for (const notice of store.dueNotifications()) {
     const current = store.get('sellerShop:' + notice.tenant);
     const recipient = store.get('sellerAlert:' + notice.tenant);
-    const watchActive = !notice.payload.watchOrderId || (store.get('shipmentWatches') || []).some(w => w.shopId === notice.tenant && w.orderId === notice.payload.watchOrderId && w.owner === notice.payload.owner && w.expires > Date.now());
-    if (!watchActive || !current || current.owner !== notice.payload.owner || recipient?.jid !== notice.payload.jid) {
+    if (!current || current.owner !== notice.payload.owner || !(store.get('sellerMembership:'+current.owner)||[]).includes('sellerShop:'+current.id) || recipient?.jid !== notice.payload.jid) {
       store.completeNotification(notice.id, 'cancelled'); sellerTools.billing.releaseIfTerminal('whatsapp:'+notice.id); continue;
+    }
+    const updateOrder=notice.payload.billing?.orderId;
+    if(updateOrder&&['status','cancellation'].includes(notice.payload.billing.kind)){
+      const earlier=store.db.prepare("SELECT payload FROM notifications WHERE tenant=? AND state='pending' AND rowid<(SELECT rowid FROM notifications WHERE id=?)").all(notice.tenant,notice.id);
+      if(earlier.some(row=>{const payload=JSON.parse(store.unseal(row.payload));return payload.owner===notice.payload.owner&&payload.jid===notice.payload.jid&&
+        (payload.watchOrderId===updateOrder||(['status','cancellation'].includes(payload.billing?.kind)&&payload.billing.orderId===updateOrder));}))continue;
     }
     const billing=sellerTools.billing.begin('whatsapp:'+notice.id);if(!billing.allowed)continue;
     try {
@@ -1036,19 +1050,7 @@ async function orderAlertStatus(user, chat) {
 }
 
 async function scanShipmentWatches() {
-  const watches=(store.get('shipmentWatches')||[]).filter(w=>w.expires>Date.now() && store.get('sellerShop:'+w.shopId)?.owner===w.owner);
-  store.set('shipmentWatches',watches);
-  if(!watches.length)return;
-  const start=(store.get('shipmentWatchOffset')||0)%watches.length;
-  for(let n=0;n<Math.min(10,watches.length);n++) {
-    const watch=watches[(start+n)%watches.length], shop=store.get('sellerShop:'+watch.shopId);
-    try {
-      const {items}=await sellerShopApi(shop).items(watch.orderId);
-      if(store.get('sellerShop:'+watch.shopId)?.owner!==watch.owner)continue;
-      observeShipment(store,shop,watch.orderId,watch.number,items);
-    } catch(error) {operations.fail('shipmentTracking',error);}
-  }
-  store.set('shipmentWatchOffset',(start+10)%watches.length);
+  return cancellationAlerts.scan();
 }
 
 async function sellerDashboard(user, chat, action, args = []) {
@@ -1190,29 +1192,20 @@ async function sellerDashboard(user, chat, action, args = []) {
       store.set('sellerAlert:' + shop.id, { jid: accountAlert.jid, cursor: accountAlert.cursor, enabledAt: accountAlert.cursor });
     }
     const record = observeShipment(store, shop, selection.orderId, selection.number, items);
-    let watches = (store.get('shipmentWatches') || []).filter(w => w.expires > Date.now());
     if (['watch','unwatch'].includes(operation)) {
       if (role !== 'owner') return telegramReply(chat, 'Only the shop owner can manage shipment alerts.', back);
-      watches = watches.filter(w => !(w.shopId === shop.id && w.orderId === selection.orderId));
-      if (operation === 'watch') {
-        if (!store.get('sellerAlert:' + shop.id)?.jid) return telegramReply(chat, 'Link WhatsApp in Settings before enabling shipment updates.', back);
-        if (watches.filter(w=>w.owner===user).length>=100) return telegramReply(chat, 'You can follow up to 100 shipments at once.', back);
-        watches.push({shopId:shop.id,orderId:selection.orderId,number:selection.number,owner:user,expires:Date.now()+89*86400000});
-      }
-      store.set('shipmentWatches',watches);
-      sellerTools.record(user, shop.id, operation === 'watch' ? 'Shipment alerts enabled' : 'Shipment alerts disabled', selection.number);
+      // Old keyboards remain safe, but never disable the automatic default.
+      store.set('shipmentWatches',(store.get('shipmentWatches')||[]).filter(w=>!(w.shopId===shop.id&&w.orderId===selection.orderId)));
     }
-    const watching = watches.some(w=>w.shopId===shop.id&&w.orderId===selection.orderId&&w.owner===shop.owner);
     if(operation==='photos')await sendOrderImages(chat, items);
     const lines = items.map(item => [
       item.product?.name || 'Unnamed item', item.product?.variation, item.product?.sellerSku,
       item.quantity == null ? null : 'Qty ' + item.quantity, itemMoney(item), item.status
     ].filter(Boolean).join(' · '));
     return telegramReply(chat, shop.name + '\nOrder ' + selection.number + '\n\n' +
-      (lines.join('\n') || 'No items returned.') + '\n\n' + shipmentDetails(record, items) + (watching ? '\nWhatsApp shipment updates: enabled' : ''), [
+      (lines.join('\n') || 'No items returned.') + '\n\n' + shipmentDetails(record, items) + '\nOrder-status updates: automatic on Telegram and linked WhatsApp. No per-order subscription needed.', [
         orderButton('🔄 Refresh shipment', 'seller:item:' + (selection.root || key)),
         orderButton('🖼 Product photos', 'seller:photos:' + (selection.root || key)),
-        ...(role === 'owner' ? [orderButton(watching ? 'Stop shipment updates' : 'Follow on WhatsApp', 'seller:' + (watching ? 'unwatch:' : 'watch:') + (selection.root || key))] : []),
         ...(role !== 'viewer' && pendingUnpacked(items).length ? [scopedButton('Choose drop-off centre', 'pack:' + selection.orderId)] : []),
         ...(role !== 'viewer' && items.some(item => item.status === 'PENDING' && item.trackingNumber) ? [scopedButton('Mark Ready to Ship', 'ready:' + selection.orderId)] : []),
         ...(role !== 'viewer' && items.some(item => item.status === 'READY_TO_SHIP' && item.trackingNumber) ? [scopedButton('Get shipping label', 'label:' + selection.orderId)] : []),
@@ -1726,7 +1719,7 @@ const sellerTools = new SellerTools({
   dashboard: sellerDashboard, begin: user => onboarding.begin(user), cancel:user=>onboarding.cancel(user), alerts: configureAccountAlerts
 });
 const bulkFulfillment=new BulkFulfillment({store,shops:user=>sellerTools.shops(user),getApi:sellerShopApi,writeError:user=>sellerTools.writeError(user),reply:telegramReply,providers:availableProviders,sendLabel:sendShippingLabel,record:(...args)=>sellerTools.record(...args)});
-const cancellationAlerts=new CancellationAlerts({store,getApi:sellerShopApi,shops:()=>store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%'").all().map(row=>store.get(row.k))});
+const cancellationAlerts=new CancellationAlerts({store,getApi:sellerShopApi,observe:observeShipment,shops:()=>store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%'").all().map(row=>store.get(row.k))});
 
 async function recoverWriteFeeds() {
   for(const row of store.db.prepare("SELECT id,body FROM write_operations WHERE state='accepted'").all()) {
@@ -1827,8 +1820,8 @@ async function tick() {
     supervisor.add('telegramProfile',300000,configureTelegramProfile);
     service('telegramReplies',deliverTelegramReplies);service('feedReplies',deliverTelegramNotices);
     service('ownerAlerts',async()=>{if(wa.online)await deliverOrderNotices();});
-    service('cancellationAlerts',()=>cancellationAlerts.scan());
-    service('sellerAlerts',scanSellerAlerts);service('sellerDelivery',deliverSellerNotifications);service('shipmentTracking',scanShipmentWatches);
+    service('orderUpdates',scanShipmentWatches);
+    service('sellerAlerts',scanSellerAlerts);service('sellerDelivery',deliverSellerNotifications);
     service('stockWatches',scanStockWatches);service('sellerTools',()=>sellerTools.tick());
   }else service('ownerAlerts',async()=>{if(wa.online)await monitor.deliver();});
   service('photos',async()=>{if(wa.online)await deliverOrderPhotos();});

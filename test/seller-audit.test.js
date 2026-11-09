@@ -218,6 +218,138 @@ test('one failed cancellation lookup does not block another order and failed loo
   assert.equal(h.replies.filter(row=>row.body?.text?.includes('was cancelled.')).length,2);
 });
 
+test('all order-status transitions are automatic, identical on both channels and use only the original order credit',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');let status='PENDING';
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});
+  h.app.store.set('billingAccount:'+user,{mode:'credits',trialEligible:true,createdAt:Date.now()-60000});
+  h.setHandler(url=>url.pathname==='/shops'?Response.json({shops:[]}):url.pathname==='/orders'?Response.json({orders:[{id:orderId,number:'AUTO',shopIds:[shopA],createdAt:new Date().toISOString()}]}):Response.json({orderId,items:[item(shopA,{status,trackingNumber:status==='PENDING'?null:'TRACK-AUTO'})]}));
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  const used=h.app.sellerTools.billing.balance(user).used;assert.equal(used,1);
+  for(status of ['READY_TO_SHIP','SHIPPED','FAILED','DELIVERED','RETURNED','CANCELLED']){
+    const sent=h.sent.length,tg=h.replies.filter(r=>r.method==='sendMessage').length;
+    await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+    assert.equal(h.sent.length,sent+1,status);assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,tg+1,status);
+    assert.equal(h.sent.at(-1).text,h.replies.filter(r=>r.method==='sendMessage').at(-1).body.text,status);
+    assert.equal(h.app.sellerTools.billing.balance(user).used,used);
+    await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();assert.equal(h.sent.length,sent+1,'same snapshot is not another event');
+  }
+  assert.equal(h.app.store.get('shipmentWatches'),undefined);
+});
+
+test('recent cancelled orders without a prior new-order alert catch up on both channels once',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});
+  h.app.store.set('sellerOrderDiscovery:'+shopA,{cursor:Date.now(),startedAt:Date.now()-2*86400000,recoveryVersion:3,reconciledAt:Date.now()});
+  const rows=[orderId,feedId,providerId].map((id,i)=>({id,number:'OLD-CANCEL-'+i,shopIds:[shopA],createdAt:new Date(Date.now()-40*86400000).toISOString()}));
+  h.setHandler(url=>{
+    if(url.pathname==='/shops')return Response.json({shops:[]});
+    if(url.pathname==='/orders'){
+      const after=url.searchParams.get('updatedAfter'),oldWindow=after&&Date.parse(after.replace(' ','T')+'+01:00')<Date.now()-40*86400000;
+      return Response.json({orders:oldWindow&&!url.searchParams.has('status')?rows:[]});
+    }
+    return Response.json({orderId:url.searchParams.get('orderId'),items:[item(shopA,{status:'CANCELED'})]});
+  });
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.equal(h.sent.length,3);assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,3);
+  assert.ok(h.sent.every(r=>r.text.includes('was cancelled.')));
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();assert.equal(h.sent.length,3);
+  assert.equal(h.app.sellerTools.billing.balance(user).used,0);
+  assert.equal(h.app.store.get('sellerOrderDiscovery:'+shopA).recoveryVersion,4);
+});
+
+for(const status of ['CANCELED','SHIPPED'])test('upgrade recovers the missing Telegram '+status+' copy without repeating a legacy WhatsApp update',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const shop=h.app.store.get('sellerShop:'+shopA),jid='2348111111111@s.whatsapp.net';
+  h.app.store.set('sellerAlert:'+shopA,{jid});
+  const states=[{id:itemId,status,tracking:'LEGACY-TRACK'}],key='shipment:'+shopA+':'+orderId;
+  h.app.store.set(key,{number:'LEGACY',sequence:2,fingerprint:createHash('sha256').update(JSON.stringify(states)).digest('hex'),history:[{at:Date.now(),states}]});
+  const legacy=key+':2';h.app.store.queueNotification(legacy,shopA,{owner:user,jid,watchOrderId:orderId,text:'Shipment update · Shop A\nOrder LEGACY\n'+status});h.app.store.completeNotification(legacy);
+  observeShipment(h.app.store,shop,orderId,'LEGACY',[item(shopA,{status,trackingNumber:'LEGACY-TRACK'})]);
+  await h.app.deliverTelegramReplies();await h.app.deliverSellerNotifications();
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,1);assert.equal(h.sent.length,0);
+  observeShipment(h.app.store,shop,orderId,'LEGACY',[item(shopA,{status,trackingNumber:'LEGACY-TRACK'})]);
+  await h.app.deliverTelegramReplies();await h.app.deliverSellerNotifications();assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,1);assert.equal(h.sent.length,0);
+});
+
+test('an automatic status event retries one failed channel without repeating the successful one or charging credits',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const shop=h.app.store.get('sellerShop:'+shopA);
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348111111111@s.whatsapp.net'});h.app.store.set('billingAccount:'+user,{mode:'credits',createdAt:Date.now()-60000});
+  observeShipment(h.app.store,shop,orderId,'RETRY-STATUS',[item()]);
+  observeShipment(h.app.store,shop,orderId,'RETRY-STATUS',[item(shopA,{status:'READY_TO_SHIP'})]);
+  h.app.wa.send=async()=>{throw Error('offline');};
+  await h.app.deliverTelegramReplies();await h.app.deliverSellerNotifications();
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,1);
+  observeShipment(h.app.store,shop,orderId,'RETRY-STATUS',[item(shopA,{status:'READY_TO_SHIP'})]);
+  h.app.wa.send=async(text,jid)=>{h.sent.push({text,jid});};h.app.store.db.prepare('UPDATE notifications SET available=0').run();
+  await h.app.deliverSellerNotifications();await h.app.deliverTelegramReplies();
+  assert.equal(h.sent.length,1);assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,1);assert.equal(h.sent[0].text,h.replies[0].body.text);assert.equal(h.app.sellerTools.billing.balance(user).used,0);
+});
+
+test('linking WhatsApp after a status update delivers the missing current copy and repairs the shop destination',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const shop=h.app.store.get('sellerShop:'+shopA);
+  observeShipment(h.app.store,shop,orderId,'LATE-LINK',[item()]);observeShipment(h.app.store,shop,orderId,'LATE-LINK',[item(shopA,{status:'SHIPPED'})]);await h.app.deliverTelegramReplies();
+  const jid='2348222222222@s.whatsapp.net';h.app.store.set('sellerAlert:account:'+user,{jid,cursor:Date.now()});
+  observeShipment(h.app.store,shop,orderId,'LATE-LINK',[item(shopA,{status:'SHIPPED'})]);await h.app.deliverSellerNotifications();await h.app.deliverTelegramReplies();
+  assert.equal(h.sent.length,1);assert.equal(h.sent[0].jid,jid);assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,1);assert.equal(h.sent[0].text,h.replies[0].body.text);
+});
+
+test('automatic tracking survives transport-history pruning and continues after an old unfollow callback',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const shop=h.app.store.get('sellerShop:'+shopA),past=Date.now()-40*86400000;
+  observeShipment(h.app.store,shop,orderId,'LONG-LIVED',[item()],past);
+  h.app.store.trackAlert('telegram:old',shopA,user,'Telegram','LONG-LIVED',past,{orderId});h.app.store.updateAlert('telegram:old','sent');
+  h.app.store.db.prepare('UPDATE alert_deliveries SET updated=?').run(past);h.app.store.prune();assert.equal(h.app.store.alertHistory(user).length,0);
+  h.setHandler(()=>Response.json({orderId,items:[item(shopA,{status:'SHIPPED'})]}));
+  await h.app.scanShipmentWatches();await h.app.deliverTelegramReplies();assert.match(textReplies(h),/Order LONG-LIVED\nStatus: Shipped/);
+});
+
+test('partial cancellations keep tracking the other items, and a late WhatsApp link gets only the latest state',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const shop=h.app.store.get('sellerShop:'+shopA);
+  const items=status=>[item(shopA,{status:'CANCELLED'}),item(shopA,{id:feedId,status})];
+  observeShipment(h.app.store,shop,orderId,'MIXED',items('PENDING'));await h.app.deliverTelegramReplies();
+  observeShipment(h.app.store,shop,orderId,'MIXED',items('SHIPPED'));await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,2);
+  h.app.store.set('sellerAlert:'+shopA,{jid:'2348222222222@s.whatsapp.net'});
+  observeShipment(h.app.store,shop,orderId,'MIXED',items('SHIPPED'));await h.app.deliverSellerNotifications();await h.app.deliverTelegramReplies();
+  assert.equal(h.sent.length,1);assert.match(h.sent[0].text,/Status: Cancelled, Shipped/);assert.equal(h.sent[0].text,h.replies.filter(r=>r.method==='sendMessage').at(-1).body.text);
+});
+
+test('cancellation spelling aliases do not create a second event but a genuine reversal and later cancellation do',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const shop=h.app.store.get('sellerShop:'+shopA);
+  observeShipment(h.app.store,shop,orderId,'CYCLE',[item(shopA,{status:'CANCELED'})]);await h.app.deliverTelegramReplies();
+  observeShipment(h.app.store,shop,orderId,'CYCLE',[item(shopA,{status:'CANCELLED'})]);await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,1);
+  observeShipment(h.app.store,shop,orderId,'CYCLE',[item(shopA,{status:'PENDING'})]);
+  observeShipment(h.app.store,shop,orderId,'CYCLE',[item(shopA,{status:'CANCELED'})]);await h.app.deliverTelegramReplies();
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,3);
+});
+
+test('WhatsApp status retries keep the same order in sequence without blocking another order',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const shop=h.app.store.get('sellerShop:'+shopA),jid='2348111111111@s.whatsapp.net';h.app.store.set('sellerAlert:'+shopA,{jid});
+  observeShipment(h.app.store,shop,orderId,'FIRST',[item()]);observeShipment(h.app.store,shop,orderId,'FIRST',[item(shopA,{status:'READY_TO_SHIP'})]);
+  h.app.wa.send=async()=>{throw Error('offline');};await h.app.deliverSellerNotifications();
+  observeShipment(h.app.store,shop,orderId,'FIRST',[item(shopA,{status:'SHIPPED'})]);
+  observeShipment(h.app.store,shop,feedId,'OTHER',[item(shopA,{status:'DELIVERED'})]);
+  h.app.wa.send=async(text,jid)=>{h.sent.push({text,jid});};await h.app.deliverSellerNotifications();
+  assert.equal(h.sent.length,1);assert.match(h.sent[0].text,/Order OTHER/);
+  h.app.store.db.prepare('UPDATE notifications SET available=0').run();await h.app.deliverSellerNotifications();
+  assert.deepEqual(h.sent.slice(1).map(r=>r.text.match(/Status: ([^\n]+)/)[1]),['Ready to ship','Shipped']);
+});
+
+test('terminal tracking periodically detects a later return without a new subscription',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const shop=h.app.store.get('sellerShop:'+shopA),key='shipment:'+shopA+':'+orderId;
+  observeShipment(h.app.store,shop,orderId,'RETURN-LATER',[item(shopA,{status:'DELIVERED'})]);await h.app.deliverTelegramReplies();
+  h.setHandler(()=>Response.json({orderId,items:[item(shopA,{status:'RETURNED'})]}));
+  await h.app.scanShipmentWatches();assert.equal(h.calls.length,0,'terminal status has a short polling cooldown');
+  h.app.store.set(key,{...h.app.store.get(key),checkedAt:Date.now()-301000});
+  await h.app.scanShipmentWatches();await h.app.deliverTelegramReplies();assert.match(h.replies.filter(r=>r.method==='sendMessage').at(-1).body.text,/Status: Returned/);
+});
+
+test('a cancelled WhatsApp delivery can recover after relinking the same number without repeating Telegram',async t=>{
+  const h=harness(t);h.connect(shopA,'Shop A');const shop=h.app.store.get('sellerShop:'+shopA),jid='2348111111111@s.whatsapp.net';h.app.store.set('sellerAlert:'+shopA,{jid});
+  observeShipment(h.app.store,shop,orderId,'RELINK',[item(shopA,{status:'SHIPPED'})]);await h.app.deliverTelegramReplies();
+  h.app.store.remove('sellerAlert:'+shopA);await h.app.deliverSellerNotifications();assert.equal(h.sent.length,0);
+  h.app.store.set('sellerAlert:'+shopA,{jid});observeShipment(h.app.store,shop,orderId,'RELINK',[item(shopA,{status:'SHIPPED'})]);
+  await h.app.deliverSellerNotifications();await h.app.deliverTelegramReplies();assert.equal(h.sent.length,1);assert.equal(h.replies.filter(r=>r.method==='sendMessage').length,1);
+});
+
 test('manual credit approval resumes parked order alerts and bills once across Telegram and WhatsApp',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');const b=h.app.sellerTools.billing;
   b.saveBank(owner,'Test Bank | 0123456789 | Courage Test');b.enable(owner);b.account(user);
@@ -926,7 +1058,7 @@ test('opening and refreshing an order edits its details without resending photos
   await h.app.processTelegramUpdate(menuCallback(photos,70,5));assert.equal(h.replies.filter(r=>r.method==='sendPhoto').length,1);
 });
 
-test('shipment details refresh status and queue WhatsApp transitions only for opted-in owners', async t => {
+test('shipment transitions reach both channels automatically without a follow button', async t => {
   const h=harness(t);h.connect(shopA,'Shop A');let status='SHIPPED';
   const jid='2348111111111@s.whatsapp.net';h.app.store.set('sellerAlert:'+shopA,{jid,cursor:Date.now()});
   h.setHandler(url=>url.pathname==='/orders' ? Response.json({orders:[{id:orderId,number:'123',shopId:shopA,status}]}) : Response.json({orderId,items:[item(shopA,{status,trackingNumber:'TRACK-123'})]}));
@@ -934,18 +1066,19 @@ test('shipment details refresh status and queue WhatsApp transitions only for op
   const action=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.callback_data.startsWith('seller:item:')).callback_data;
   await h.app.sellerDashboard(user,user,action);
   assert.match(h.replies.at(-1).body.text,/TRACK-123/);
-  const follow=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Follow on WhatsApp').callback_data;
-  await h.app.sellerDashboard(other,other,follow);
-  assert.equal(h.app.store.get('shipmentWatches'),undefined);
-  await h.app.sellerDashboard(user,user,follow);
-  assert.equal(h.app.store.get('shipmentWatches').length,1);
+  assert.ok(!h.replies.at(-1).body.reply_markup.inline_keyboard.flat().some(b=>/Follow|Stop shipment/.test(b.text)));
+  assert.match(h.replies.at(-1).body.text,/updates: automatic/);
+  await h.app.deliverTelegramReplies();await h.app.deliverSellerNotifications();
+  const initial=h.sent.length;
   status='DELIVERED';await h.app.scanShipmentWatches();
   assert.equal(h.app.store.notificationStats().pending,1);
-  await h.app.deliverSellerNotifications();assert.match(h.sent.at(-1).text,/Shipment update · Shop A/);assert.match(h.sent.at(-1).text,/Delivered/);
+  await h.app.deliverSellerNotifications();await h.app.deliverTelegramReplies();assert.match(h.sent.at(-1).text,/Jumia order update · Shop A/);assert.match(h.sent.at(-1).text,/Delivered/);
+  assert.equal(h.sent.length,initial+1);
+  assert.equal(h.replies.filter(r=>r.method==='sendMessage').at(-1).body.text,h.sent.at(-1).text);
   await h.app.scanShipmentWatches();assert.equal(h.app.store.notificationStats().pending,undefined);
   await h.app.sellerDashboard(user,user,action);assert.match(h.replies.at(-1).body.text,/Status history observed/);
-  const stop=h.replies.at(-1).body.reply_markup.inline_keyboard.flat().find(b=>b.text==='Stop shipment updates').callback_data;
-  await h.app.sellerDashboard(user,user,stop);assert.equal(h.app.store.get('shipmentWatches').length,0);
+  await h.app.sellerDashboard(user,user,action.replace('seller:item:','seller:unwatch:'));
+  assert.match(h.replies.at(-1).body.text,/updates: automatic/);
 });
 
 test('shipment watches stop polling disconnected shops', async t => {
@@ -953,12 +1086,12 @@ test('shipment watches stop polling disconnected shops', async t => {
   await h.app.scanShipmentWatches();assert.equal(h.calls.length,0);assert.equal(h.app.store.get('shipmentWatches').length,0);
 });
 
-test('stopping shipment updates cancels a queued transition before sending', async t => {
+test('legacy queued shipment transitions no longer require a watch before sending', async t => {
   const h=harness(t);h.connect(shopA,'Shop A');const jid='2348111111111@s.whatsapp.net';
   h.app.store.set('sellerAlert:'+shopA,{jid,cursor:Date.now()});
   h.app.store.queueNotification('shipment-event',shopA,{owner:user,jid,watchOrderId:orderId,text:'Delivered'});
   await h.app.deliverSellerNotifications();
-  assert.equal(h.sent.length,0);assert.equal(h.app.store.notificationStats().cancelled,1);
+  assert.equal(h.sent.length,1);assert.equal(h.app.store.notificationStats().sent,1);
 });
 
 test('mixed-status shipping orders are checked against scoped items and staff cannot follow', async t => {
@@ -1079,7 +1212,7 @@ test('failed WhatsApp sends do not create a challenge or replace the verified nu
   assert.equal(h.app.store.get(key).jid,'2348111111111@s.whatsapp.net');
 });
 
-test('verified owner WhatsApp links legacy shops and shipment following repairs existing connections', async t => {
+test('verified owner WhatsApp links legacy shops and automatic tracking repairs existing connections', async t => {
   const h=harness(t); h.connect(shopA,'Legacy shop',owner);
   const shopKey='sellerShop:'+shopA;
   h.app.store.set(shopKey,{...h.app.store.get(shopKey),legacy:true});
@@ -1096,12 +1229,12 @@ test('verified owner WhatsApp links legacy shops and shipment following repairs 
   });
   h.app.sellerOrderLinks.set('watch-test',{user:owner,shopId:shopA,orderId,number:'123',expires:Date.now()+60000});
   await h.app.sellerDashboard(owner,owner,'seller:watch:watch-test');
-  assert.equal(h.app.store.get('shipmentWatches').length,1);
-  assert.match(textReplies(h),/WhatsApp shipment updates: enabled/);
+  assert.equal(h.app.store.get('shipmentWatches').length,0);
+  assert.match(textReplies(h),/updates: automatic/);
   status='SHIPPED';
   await h.app.scanShipmentWatches();
   await h.app.deliverSellerNotifications();
-  assert.ok(h.sent.some(s=>s.jid==='2348111111111@s.whatsapp.net'&&/Shipment update.*Legacy shop/s.test(s.text)));
+  assert.ok(h.sent.some(s=>s.jid==='2348111111111@s.whatsapp.net'&&/Jumia order update.*Legacy shop/s.test(s.text)));
   await h.app.configureAccountAlerts(owner,owner,'alertSet','off');
   assert.equal(h.app.store.get('sellerAlert:'+shopA),undefined);
   status='DELIVERED'; const before=h.sent.length;
@@ -1200,7 +1333,7 @@ test('a failed updated-date query does not block created-date recovery and scan 
   assert.doesNotMatch(textReplies(h),/Private shop/);
 });
 
-test('catch-up does not alert historical cancelled or shipped orders and splits large pending notices',async t=>{
+test('catch-up recovers old statuses as free updates while large new-order alerts still split',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');
   let status='CANCELED';
   h.setHandler(url=>{
@@ -1209,10 +1342,13 @@ test('catch-up does not alert historical cancelled or shipped orders and splits 
     return Response.json({orderId,items:[item(shopA,{status,product:{name:'Glass '.repeat(1000)}})]});
   });
   await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
-  assert.equal(h.replies.length,0);
+  assert.match(textReplies(h),/Order BULKY was cancelled/);
   status='SHIPPED';await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
-  assert.equal(h.replies.length,0);
-  status='PENDING';await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
+  assert.match(textReplies(h),/Status: Shipped/);
+  assert.doesNotMatch(textReplies(h),/New Jumia order/);
+  h.replies.length=0;
+  status='PENDING';h.setHandler(url=>url.pathname==='/shops'?Response.json({shops:[]}):url.pathname==='/orders'?Response.json({orders:[{id:feedId,number:'NEW-BULKY',shopIds:[shopA],createdAt:new Date().toISOString()}]}):Response.json({orderId:feedId,items:[item(shopA,{status,product:{name:'Glass '.repeat(1000)}})]}));
+  await h.app.scanSellerAlerts();await h.app.deliverTelegramReplies();
   const parts=h.replies.filter(r=>r.method==='sendMessage');
   assert.ok(parts.length>1);
   assert.ok(parts.every(part=>Array.from(part.body.text).length<=1800));

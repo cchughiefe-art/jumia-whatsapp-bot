@@ -130,7 +130,7 @@ export class Billing {
     if(!row)return {allowed:true};
     const detail=JSON.parse(this.store.unseal(row.body)),a=this.startTrial(row.owner),b=detail.billing;
     // Do not charge old imports, status watches, untracked legacy queues or undated orders.
-    if(a.mode!=='credits'||b?.kind==='cancellation'||!b?.orderId||!Number.isFinite(Date.parse(b.createdAt))||Date.parse(b.createdAt)<a.createdAt)return {allowed:true};
+    if(a.mode!=='credits'||['cancellation','status'].includes(b?.kind)||!b?.orderId||!Number.isFinite(Date.parse(b.createdAt))||Date.parse(b.createdAt)<a.createdAt)return {allowed:true};
     const key=hash(row.owner+':'+row.tenant+':'+b.orderId);
     return this.store.transaction(()=>{
       const usage=this.store.db.prepare('SELECT state FROM billing_order_usage WHERE id=?').get(key);

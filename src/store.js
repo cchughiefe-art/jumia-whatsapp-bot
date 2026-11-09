@@ -551,12 +551,12 @@ export class Store {
         .run(now - 7 * 86400000);
       for (const { k } of this.db
         .prepare(
-          "SELECT k FROM kv WHERE k LIKE 'productDraft:%' OR k LIKE 'shipment:%' OR k LIKE 'staffInvite:%' OR k LIKE 'onboarding:%' OR k LIKE 'bulk:%'",
+          "SELECT k FROM kv WHERE k LIKE 'productDraft:%' OR k LIKE 'shipment:%' OR k LIKE 'shipmentEvent:%' OR k LIKE 'cancelledAlert:%' OR k LIKE 'staffInvite:%' OR k LIKE 'onboarding:%' OR k LIKE 'bulk:%'",
         )
         .all()) {
         const value = this.get(k),
           last = value.history?.at(-1)?.at;
-        if ((k.startsWith("bulk:") && value.phase==="completed" && value.finishedAt<now-30*86400000) || (value.expires < now && !["running","completed"].includes(value.phase)) || (last && last < now - 180 * 86400000))
+        if ((k.startsWith("bulk:") && value.phase==="completed" && value.finishedAt<now-30*86400000) || (value.expires < now && !["running","completed"].includes(value.phase)) || (last && last < now - 180 * 86400000) || (/^(shipmentEvent|cancelledAlert):/.test(k)&&value.at<now-180*86400000))
           this.remove(k);
       }
     });

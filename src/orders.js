@@ -19,10 +19,10 @@ export async function* orderQueuePages(api, { status, size = 25, sort = 'DESC', 
   }
 }
 
-const normalized = (value) =>
-  typeof value === "string"
-    ? value.toUpperCase().replaceAll("-", "_")
-    : undefined;
+const normalized = value => {
+  const status=typeof value==='string'?value.toUpperCase().replaceAll('-','_'):undefined;
+  return status==='CANCELLED'?'CANCELED':status;
+};
 export function orderMightBelong(order, shopId) {
   const id = shopId.toLowerCase();
   if (typeof order.shopId === "string")

@@ -119,7 +119,7 @@ export class SellerTools {
     const checks = owned.length ? '\nOrder checks: ' + recent + '/' + owned.length + ' shops checked recently' + (recent < owned.length ? ' · needs attention' : '') : '';
     const telegram = owned.length ? '\nTelegram alerts: ' + this.store.db.prepare("SELECT COUNT(*) count FROM alert_deliveries WHERE owner=? AND channel='Telegram' AND state IN ('pending','awaiting_credit') AND tenant IN ("+owned.map(()=>'?').join(',')+")").get(user,...owned.map(shop=>shop.id)).count + ' order alerts waiting' : '';
     const setup=owned.length&&!this.store.get('sellerAlert:account:'+user)?.jid&&user!==this.owner?'\n\nTelegram alerts are ready. Next: Settings → WhatsApp alerts to link your number.':'';
-    return this.reply(chat, '🏪 Seller Dashboard\n' + name + '\n' + role + credits + checks + telegram + alerts + setup + '\n\nWhat would you like to do?', [
+    return this.reply(chat, '🏪 Seller Dashboard\n' + name + '\n' + role + credits + checks + telegram + alerts + (owned.length?'\nOrder-status updates: automatic · no per-order subscription':'') + setup + '\n\nWhat would you like to do?', [
       [...row('⏳ Pending', 'pending'), ...row('🚚 Ready to ship', 'ready')],
       [...row('📦 Orders', 'orderMenu'), ...row('🛍 Products', 'catalog')],
       [...row('🖨 Shipping labels', 'labels'), ...row('📋 Activity', 'history')],
