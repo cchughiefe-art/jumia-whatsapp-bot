@@ -74,7 +74,7 @@ export function eraseSeller(store, user) {
       )
         store.remove(k);
       else if (
-        /^(staffInvite|toolFeed|sellerFeed|serviceNotice|supportNotice|billingGift):/.test(
+        /^(staffInvite|toolFeed|sellerFeed|serviceNotice|supportNotice|billingGift|autoAdminNotice):/.test(
           k,
         )
       ) {
@@ -82,6 +82,7 @@ export function eraseSeller(store, user) {
         if (
           value?.user === user ||
           value?.owner === user ||
+          value?.sourceOwner === user ||
           ownedIds.has(value?.shopId)
         )
           store.remove(k);

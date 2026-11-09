@@ -17,7 +17,7 @@ const jid='2348012345678@s.whatsapp.net',photo='https://ng.jumia.is/item.jpg';
 const pdf=Buffer.from('%PDF-1.4\nfixture').toString('base64');
 function fixture(t){
   const dir=mkdtempSync(join(tmpdir(),'auto-fulfilment-')),store=new Store(dir,randomBytes(32).toString('base64'));
-  let now=Date.now();const replies=[],calls=[],documents=[];
+  let now=Date.now();const replies=[],calls=[],documents=[],adminMessages=[];
   const shop={id:shopId,name:'Pilot shop',owner:user,credentialKey:'credential:'+user};
   const order={id:oid(1),number:'12345',shopIds:[shopId],createdAt:new Date(now+100).toISOString()};
   let items=[{id:oid(10),shopId,status:'PENDING',shipmentType:'Dropshipping',product:{name:'Phone glass'}}];
@@ -40,16 +40,16 @@ function fixture(t){
       throw Error('Unexpected endpoint');
     }
   };
-  const tools=new SellerTools({store,owner,config:{country:'NG',businessClient:'jumia-ng'},ownerApi:{async *pages(){yield [];}},getApi:()=>api,
+  const tools=new SellerTools({store,owner,config:{country:'NG',businessClient:'jumia-ng',ownerPhone:'2348098765432'},ownerApi:{async *pages(){yield [];}},getApi:()=>api,
     reply:async(chat,text,buttons)=>replies.push({chat,text,buttons}),telegram:async()=>({username:'TestJumiaBot'}),
-    wa:{online:true,sendDocument:async(bytes,name,caption,to)=>{if(state.failSend)throw Error('offline');documents.push({bytes,name,caption,to});}},begin:()=>{},dashboard:()=>{}});
+    wa:{online:true,send:async(text,to)=>{if(state.failAdminSend)throw Error('offline');adminMessages.push({text,to});},sendDocument:async(bytes,name,caption,to)=>{if(state.failSend)throw Error('offline');documents.push({bytes,name,caption,to});}},begin:()=>{},dashboard:()=>{}});
   tools.autoFulfillment=new AutoFulfillment(tools,()=>now);
   function connect(){store.set('sellerShop:'+shopId,shop);store.set('sellerMembership:'+user,['sellerShop:'+shopId]);store.set('credential:'+user,{oauth:{}});store.set('sellerAlert:'+shopId,{jid});store.set('sellerAlert:account:'+user,{jid});store.set('dropoff:'+shopId,{id:hubId,name:'Alaba'});}
   function enable(){connect();store.set('autoFulfillment:'+shopId,{owner:user,credentialKey:shop.credentialKey,jid,hub:{id:hubId,name:'Alaba'},enabled:true,enabledAt:now,revision:'revision-1'});}
   function queued(withPhotos=true){tools.autoFulfillment.observe(shop,order,items);tools.autoFulfillment.alertSent(shopId,order.id,jid,withPhotos?[{photo}]:[]);}
   const autoPhoto={shopId,orderId:order.id,jid,owner:user,photo};
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
-  return {store,tools,auto:tools.autoFulfillment,shop,order,state,replies,calls,documents,api,connect,enable,queued,autoPhoto,advance:ms=>{now+=ms;},items:()=>items,setItems:value=>{items=value;},job:()=>store.get('autoJob:'+shopId+':'+order.id)};
+  return {store,tools,auto:tools.autoFulfillment,shop,order,state,replies,calls,documents,adminMessages,api,connect,enable,queued,autoPhoto,advance:ms=>{now+=ms;},items:()=>items,setItems:value=>{items=value;},job:()=>store.get('autoJob:'+shopId+':'+order.id)};
 }
 function action(f,text){return f.replies.at(-1).buttons.flat().find(b=>b.text.includes(text)).callback_data;}
 const count=(f,path)=>f.calls.filter(c=>c.path===path).length;
@@ -171,6 +171,45 @@ test('multi-package orders send each matched label, and invalid PDFs are not for
 
 test('exhausted product-image delivery stops automatic fulfilment rather than silently skipping it',async t=>{
   const f=fixture(t);f.enable();f.queued();f.auto.photoSent(f.autoPhoto,true);await f.auto.tick();assert.equal(f.job().phase,'review');assert.equal(f.calls.length,0);
+});
+
+test('processing errors go to the platform owner WhatsApp and Telegram, never the vendor',async t=>{
+  const f=fixture(t);f.enable();f.state.hubAvailable=false;f.queued(false);await f.auto.tick();
+  assert.equal(f.job().phase,'review');assert.equal(f.adminMessages.length,1);assert.equal(f.adminMessages[0].to,'2348098765432@s.whatsapp.net');assert.notEqual(f.adminMessages[0].to,jid);
+  assert.match(f.adminMessages[0].text,/Pilot shop[\s\S]*Vendor Telegram ID: 200[\s\S]*Order: 12345[\s\S]*saved hub/);
+  const notice=f.store.get('supportNotice:auto:'+shopId+':'+f.order.id);assert.equal(notice.user,owner);assert.equal(notice.sourceOwner,user);
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM notifications WHERE id LIKE 'autoReview:%'").get().n,0);
+  await f.auto.tick();assert.equal(f.adminMessages.length,1);
+});
+
+test('administrator WhatsApp failures survive restart and use the verified owner number',async t=>{
+  const f=fixture(t);f.enable();f.state.failAdminSend=true;f.state.hubAvailable=false;f.queued(false);
+  f.store.set('sellerAlert:account:'+owner,{jid:'2348077777777@s.whatsapp.net'});await f.auto.tick();assert.equal(f.adminMessages.length,0);
+  const queued=f.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'autoAdminNotice:%'").get().k;assert.equal(f.store.get(queued).state,'pending');
+  f.advance(61000);f.state.failAdminSend=false;await new AutoFulfillment(f.tools,f.auto.now).tick();assert.equal(f.adminMessages.length,1);assert.equal(f.adminMessages[0].to,'2348077777777@s.whatsapp.net');assert.equal(f.store.get(queued).state,'sent');
+});
+
+test('sustained processing retries notify the owner without sending the error to the vendor',async t=>{
+  const f=fixture(t);f.enable();f.state.label='bad';f.queued(false);
+  for(let n=0;n<5;n++){await f.auto.tick();f.advance(301000);}
+  assert.equal(f.adminMessages.length,1);assert.match(f.adminMessages[0].text,/waiting for recovery[\s\S]*Step: labels/);
+  assert.equal(f.store.get('supportNotice:auto-retry:'+shopId+':'+f.order.id).user,owner);assert.equal(f.documents.length,0);assert.equal(count(f,'/orders/pack'),1);
+});
+
+test('unsent legacy vendor error notices are rerouted before normal notification delivery',async t=>{
+  const f=fixture(t);f.enable();f.queued(false);const id='autoReview:'+shopId+':'+f.order.id;
+  f.store.queueNotification(id,shopId,{owner:user,jid,text:'Old processing failure',orderNumber:'12345'});
+  f.store.set('supportNotice:auto-retry:'+shopId+':'+f.order.id,{user,text:'Old retry failure'});
+  const restarted=new AutoFulfillment(f.tools,f.auto.now);assert.equal(f.store.db.prepare('SELECT state FROM notifications WHERE id=?').get(id).state,'cancelled');
+  assert.equal(f.store.get('supportNotice:auto-retry:'+shopId+':'+f.order.id).user,owner);
+  await restarted.deliverAdminAlerts();assert.equal(f.adminMessages.length,2);assert.ok(f.adminMessages.every(m=>m.to==='2348098765432@s.whatsapp.net'));
+});
+
+test('deleting a vendor removes pending administrator escalations about that vendor',t=>{
+  const f=fixture(t);f.enable();f.queued(false);f.auto.review(f.job(),'Test issue');
+  assert.ok(f.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'autoAdminNotice:%'").get());eraseSeller(f.store,user);
+  assert.equal(f.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'autoAdminNotice:%'").get(),undefined);
+  assert.equal(f.store.get('supportNotice:auto:'+shopId+':'+f.order.id),undefined);
 });
 
 test('a waiting order cannot starve later orders for the same vendor',async t=>{

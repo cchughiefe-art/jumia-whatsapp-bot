@@ -10,7 +10,7 @@ const terminal = new Set(['done','review','cancelled']);
 // One persisted workflow per shop/order. Mutation attempts are saved BEFORE
 // calling Jumia. An uncertain pack/RTS is reconciled by reads, never replayed.
 export class AutoFulfillment {
-  constructor(tools, now = () => Date.now()) { this.t=tools; this.store=tools.store; this.now=now; }
+  constructor(tools, now = () => Date.now()) { this.t=tools; this.store=tools.store; this.now=now; this.recoverAdminAlerts(); }
   labelsKey(job) { return 'autoLabels:'+job.shopId+':'+job.orderId; }
   key(shopId,orderId) { return 'autoJob:'+shopId+':'+orderId; }
   destination(shop) { return this.store.get('sellerAlert:account:'+shop.owner)?.jid || this.store.get('sellerAlert:'+shop.id)?.jid; }
@@ -160,11 +160,55 @@ export class AutoFulfillment {
     if(failed){this.review(job,'The product image could not be sent. Check WhatsApp and fulfil this order manually.');return;}
     job.sentPhotos=[...new Set([...job.sentPhotos,photo.photo])];this.save(job);
   }
-  review(job,issue) {
-    job.phase='review';job.issue=issue;delete job.labels;this.store.remove(this.labelsKey(job));this.save(job);
-    this.store.set('supportNotice:auto:'+job.shopId+':'+job.orderId,{user:job.owner,text:'Automatic fulfilment needs attention\nOrder '+job.number+'\n'+issue+'\nOpen Orders to inspect the current state. No packing or Ready to Ship request will be repeated.'});
+  notifyAdmin(job,issue,kind='review',stage=job.phase) {
     const shop=this.store.get('sellerShop:'+job.shopId);
-    if(shop?.owner===job.owner&&this.destination(shop)===job.jid)this.store.queueNotification('autoReview:'+job.shopId+':'+job.orderId,job.shopId,{owner:job.owner,jid:job.jid,text:shop.name+'\nOrder '+job.number+' · automatic fulfilment stopped\n'+issue+'\nOpen Orders to review.',orderNumber:job.number});
+    const text='Automatic fulfilment '+(kind==='review'?'needs attention':'is waiting for recovery')+
+      '\nShop: '+(shop?.name||job.shopId)+'\nShop ID: '+job.shopId+'\nVendor Telegram ID: '+job.owner+
+      '\nOrder: '+job.number+'\nStep: '+stage+'\n'+issue+
+      '\nCheck the current Jumia state before any retry. Unconfirmed packing or Ready to Ship writes are not repeated.';
+    const id='autoAdminNotice:'+kind+':'+job.shopId+':'+job.orderId;
+    this.store.transaction(()=>{
+      const telegramKey='supportNotice:'+(kind==='review'?'auto:':'auto-retry:')+job.shopId+':'+job.orderId;
+      const previous=this.store.get(telegramKey);
+      if(!this.store.get(id)||(previous&&previous.user!==this.t.owner))this.store.set(telegramKey,
+        {user:this.t.owner,sourceOwner:job.owner,shopId:job.shopId,text});
+      if(!this.store.get(id))this.store.set(id,{user:this.t.owner,sourceOwner:job.owner,shopId:job.shopId,orderId:job.orderId,text,created:this.now(),state:'pending',attempts:0});
+    });
+  }
+  recoverAdminAlerts() {
+    if(!/^[1-9]\d*$/.test(String(this.t.owner||'')))return;
+    // Reroute unsent notices left by the previous release before any worker
+    // can deliver them to a vendor. Sent messages cannot be recalled.
+    for(const row of this.store.db.prepare("SELECT id,tenant,payload FROM notifications WHERE id LIKE 'autoReview:%' AND state='pending'").all()){
+      const payload=JSON.parse(this.store.unseal(row.payload)),orderId=row.id.split(':').at(-1);
+      const job=this.store.get(this.key(row.tenant,orderId))||{shopId:row.tenant,orderId,owner:payload.owner,number:payload.orderNumber||orderId,phase:'review'};
+      this.store.transaction(()=>{this.notifyAdmin(job,payload.text,'review');this.store.completeNotification(row.id,'cancelled');});
+    }
+    for(const {k}of this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'supportNotice:auto:%' OR k LIKE 'supportNotice:auto-retry:%'").all()){
+      const notice=this.store.get(k);if(!notice||notice.user===this.t.owner)continue;
+      const parts=k.split(':'),shopId=parts[2],orderId=parts[3];
+      const job=this.store.get(this.key(shopId,orderId))||{shopId,orderId,owner:notice.user,number:orderId,phase:'review'};
+      this.notifyAdmin(job,notice.text,k.startsWith('supportNotice:auto-retry:')?'retry':'review');
+    }
+  }
+  async deliverAdminAlerts() {
+    if(!this.t.wa?.online)return;
+    const jid=this.store.get('sellerAlert:account:'+this.t.owner)?.jid||
+      (/^\d{8,16}$/.test(this.t.config?.ownerPhone||'')?this.t.config.ownerPhone+'@s.whatsapp.net':undefined);
+    if(!/^\d{8,16}@s\.whatsapp\.net$/.test(jid||''))return;
+    let count=0;
+    for(const {k}of this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'autoAdminNotice:%' ORDER BY k").all()){
+      const notice=this.store.get(k);
+      if(notice?.user!==this.t.owner||notice.state!=='pending'||notice.retryAt>this.now())continue;
+      if(count++>=10)break;
+      try{await this.t.wa.send(notice.text,jid);this.store.set(k,{...notice,state:'sent',sentAt:this.now()});}
+      catch{const attempts=notice.attempts+1;this.store.set(k,{...notice,attempts,retryAt:this.now()+Math.min(300000,30000*2**Math.min(attempts,4))});}
+    }
+  }
+  review(job,issue) {
+    const stage=job.phase;
+    job.phase='review';job.issue=issue;delete job.labels;this.store.remove(this.labelsKey(job));this.save(job);
+    this.notifyAdmin(job,issue,'review',stage);
   }
   access(job) {
     const shop=this.store.get('sellerShop:'+job.shopId),config=this.store.get('autoFulfillment:'+job.shopId);
@@ -173,10 +217,17 @@ export class AutoFulfillment {
   }
   async step(job) {
     let context;
-    try{context=this.access(job);}catch{job.phase='cancelled';job.issue='Setup or access changed; review this order manually.';delete job.labels;this.store.remove(this.labelsKey(job));this.save(job);return;}
+    try{context=this.access(job);}catch{
+      const stage=job.phase,config=this.store.get('autoFulfillment:'+job.shopId);
+      job.phase='cancelled';job.issue='Setup or access changed; the current Jumia order needs review.';delete job.labels;this.store.remove(this.labelsKey(job));this.save(job);
+      if(['pack-attempted','ready-attempted','labels'].includes(stage)||(config?.enabled&&config.revision===job.revision))this.notifyAdmin(job,job.issue,'review',stage);
+      return;
+    }
     const {shop,config,api}=context;
-    if(!this.t.wa?.online)return;
-    if(!job.alertSent||job.photos.some(p=>!job.sentPhotos.includes(p)))return;
+    if(!this.t.wa?.online||!job.alertSent||job.photos.some(p=>!job.sentPhotos.includes(p))){
+      if(this.now()-job.created>300000&&!job.waitAlerted){job.waitAlerted=true;this.save(job);this.notifyAdmin(job,'The vendor order alert or product images are still waiting for WhatsApp acceptance.','retry');}
+      return;
+    }
     let items=await this.items(api,job.orderId,job.shopId);
     if(items.length!==job.ids.length||items.some(i=>!job.ids.includes(i.id)||!['PENDING','READY_TO_SHIP'].includes(i.status)||String(i.shipmentType).toLowerCase()!=='dropshipping'))return this.review(job,'The order changed, was cancelled, or contains items requiring manual fulfilment.');
     if(job.phase==='waiting'){
@@ -244,9 +295,10 @@ export class AutoFulfillment {
         if(seen.has(job.owner))continue;seen.add(job.owner);
         try{await this.step(job);job.failures=0;delete job.retryAt;this.save(job);}
         catch{job.failures=(job.failures||0)+1;job.retryAt=this.now()+Math.min(300000,30000*2**Math.min(job.failures,4));this.save(job);
-          if(job.failures===5)this.store.set('supportNotice:auto-retry:'+job.shopId+':'+job.orderId,{user:job.owner,text:'Automatic fulfilment is waiting for Jumia or WhatsApp\nOrder '+job.number+'\nCurrent step: '+job.phase+'\nThe saved step will be checked again. Unconfirmed packing or Ready to Ship writes are not repeated.'});}
+          if(job.failures===5)this.notifyAdmin(job,'Jumia or WhatsApp could not complete the saved step after repeated attempts. Recovery will check it again.','retry');}
       }
       this.offset=start+1;
+      await this.deliverAdminAlerts();
     }finally{this.running=false;}
   }
 }
