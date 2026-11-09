@@ -9,9 +9,9 @@ export class BillingUI {
     if(shops.length&&!shops.some(s=>s.owner===user))return this.t.reply(chat,'Billing belongs to the shop owner. Your staff access does not require separate order credits.',[home]);
     const a=this.b.startTrial(user),w=this.b.balance(user),trial=this.b.trial(user),invoices=this.b.invoices(user);
     const trialText=a.mode==='credits'?(trial.granted?'Free trial: '+trial.available+' of '+trial.granted+' free order alerts remaining\nTrial alerts used: '+trial.used+'\nTrial alerts reserved: '+trial.held:trial.eligible?'Connect an eligible Jumia shop to activate '+freeTrialOrders+' free order alerts.':a.trial?'The one-time free trial has already been claimed.':'Standard order-credit account.')+'\nNo automatic payment. Cancellation updates are free.\n\n':'';
-    return this.t.reply(chat,'💳 Order credits\n\n'+trialText+(a.mode==='free'?'Your existing free access is preserved. No order charges apply.':'Available: '+w.available+' orders\nReserved for pending alerts: '+w.held+'\nUsed: '+w.used+' orders')+
+    return this.t.reply(chat,'💳 Order credits\n\n'+trialText+(a.mode==='free'?(a.freePilot?'Free pilot access. No order charges or credit limit.':'Your existing free access is preserved. No order charges apply.'):'Available: '+w.available+' orders\nReserved for pending alerts: '+w.held+'\nUsed: '+w.used+' orders')+
       (a.bonus?'\nExtra free credits: '+a.bonus.available+' available · '+a.bonus.held+' reserved':'')+
-      '\n\nNGN 20 for 1 order\nNGN 500 for 30 orders · save NGN 100\nNGN 1,000 for 60 orders · save NGN 200\nManual bank transfer only. Upload your payment receipt image for review. Credits are added after the owner confirms receipt.\n\nOne credit covers a new unique order across both channels, retries and later status updates. Old imports are not charged. Reserved credits are not completed charges.\n\n'+
+      (a.freePilot?'':'\n\nNGN 20 for 1 order\nNGN 500 for 30 orders · save NGN 100\nNGN 1,000 for 60 orders · save NGN 200\nManual bank transfer only. Upload your payment receipt image for review. Credits are added after the owner confirms receipt.\n\nOne credit covers a new unique order across both channels, retries and later status updates. Old imports are not charged. Reserved credits are not completed charges.\n\n')+
       (invoices.length?'Recent invoices\n'+invoices.slice(0,5).map(i=>i.id.slice(0,8)+' · NGN '+i.amount+' · '+i.credits+' orders · '+i.state).join('\n'):'No invoices yet.'),[
       ...(a.mode==='credits'&&this.t.store.get('billingSettings')?.enabled?Object.entries(bundles).map(([key,b])=>this.t.choice(user,'billingBuy',key,'NGN '+b.amount+' · '+b.credits+' order'+(b.credits===1?'':'s'))):[]),
       ...(!shops.length?[row('Connect my shop','connect'),row('Try the free demo','demo')]:[]),
@@ -49,7 +49,7 @@ export class BillingUI {
       '\nExisting free accounts stay free.\n\n'+(s.number?'Receiving account\n'+s.bank+'\n'+s.number+'\n'+s.name:'Receiving bank details are not configured. New charges cannot be enabled yet.')+
       '\n\nConfirmed payments: NGN '+paid+'\nPayments awaiting review: '+this.t.store.db.prepare("SELECT COUNT(*) n FROM billing_invoices WHERE state='review'").get().n+
       '\nConfirm actual money received before approving. One bank reference can credit only one invoice.',[
-      row('Give extra free credits','billingGifts:0'),row('Set receiving bank details','billingBank'),
+      row('Invite a free pilot vendor','autoInvite'),row('Give extra free credits','billingGifts:0'),row('Set receiving bank details','billingBank'),
       ...(!s.enabled&&s.number?[this.t.choice(user,'billingEnable',{},'Review enabling new-seller billing')]:[]),
       ...reviews.map(i=>this.t.choice(user,'billingReview',i.id,'Review NGN '+i.amount+' · '+i.id.slice(0,8))),row('Confirmed payment receipts','billingReceipts:0'),row('Refresh','billingAdmin'),home]);
   }

@@ -106,6 +106,12 @@ export class WhatsApp {
       image: Buffer.concat(chunks, size), caption
     });
   }
+  async sendDocument(pdf, fileName, caption, jid) {
+    if (!this.online || !this.sock) throw new Error('WhatsApp is offline; document remains queued');
+    if (!Buffer.isBuffer(pdf) || pdf.length > 20_000_000 || pdf.subarray(0,5).toString() !== '%PDF-') throw new Error('Invalid PDF shipping label');
+    if (!/^\d{8,16}@s\.whatsapp\.net$/.test(jid || '')) throw new Error('A verified WhatsApp destination is required');
+    await this.sock.sendMessage(jid, {document:pdf,mimetype:'application/pdf',fileName,caption});
+  }
   async send(text, jid = this.config.ownerPhone + '@s.whatsapp.net') {
     if (!this.online || !this.sock) throw new Error('WhatsApp is offline; notification remains queued');
     const s = String(text);

@@ -45,6 +45,15 @@ export class Billing {
     const used=Math.max(0,w.used-(a.bonus?.used||0)),remaining=Math.max(0,granted-used),held=Math.min(Math.max(0,w.held-(a.bonus?.held||0)),remaining);
     return {granted,available:Math.min(w.available,Math.max(0,remaining-held)),held,used:Math.min(granted,used),eligible:Boolean(a.trialEligible)};
   }
+  grantFreePilot(actor,user){
+    if(actor!==this.owner)throw Error('Only the bot owner can grant free pilot access.');
+    if(!person(user)||user===this.owner)throw Error('Choose a vendor account.');
+    if(this.balance(user).held)throw Error('Resolve pending credit reservations before granting free access.');
+    const account=this.account(user);
+    this.store.set('billingAccount:'+user,{...account,mode:'free',freePilot:true,freeGrantedBy:actor,freeGrantedAt:this.now()});
+    this.store.audit({at:this.now(),user:actor,action:'Free pilot access granted',seller:user});
+    this.wake(user);
+  }
   giftTarget(actor,user){
     if(actor!==this.owner)throw Error('Only the bot owner can grant free credits.');
     if(!person(user)||user===this.owner||(this.store.get('sellerMembership:'+user)||[]).every(k=>this.store.get(k)?.owner!==user))throw Error('Choose a connected shop owner.');

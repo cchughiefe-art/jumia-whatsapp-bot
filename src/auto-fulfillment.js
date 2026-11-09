@@ -1,0 +1,252 @@
+import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { orderQueuePages, orderMightBelong } from './orders.js';
+
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const button = (text, action) => [{text, callback_data:'tools:'+action}];
+const home = button('🏠 Dashboard','home');
+const hash = value => createHash('sha256').update(value).digest('hex');
+const terminal = new Set(['done','review','cancelled']);
+
+// One persisted workflow per shop/order. Mutation attempts are saved BEFORE
+// calling Jumia. An uncertain pack/RTS is reconciled by reads, never replayed.
+export class AutoFulfillment {
+  constructor(tools, now = () => Date.now()) { this.t=tools; this.store=tools.store; this.now=now; }
+  labelsKey(job) { return 'autoLabels:'+job.shopId+':'+job.orderId; }
+  key(shopId,orderId) { return 'autoJob:'+shopId+':'+orderId; }
+  destination(shop) { return this.store.get('sellerAlert:account:'+shop.owner)?.jid || this.store.get('sellerAlert:'+shop.id)?.jid; }
+  configured(shop,config=this.store.get('autoFulfillment:'+shop.id)) {
+    return Boolean(config?.enabled&&config.owner===shop.owner&&config.credentialKey===shop.credentialKey&&config.jid===this.destination(shop)&&config.hub?.id===this.store.get('dropoff:'+shop.id)?.id);
+  }
+  async owned(user,id) {
+    const shop=(await this.t.shops(user)).find(s=>s.id===id&&s.owner===user);
+    if(!shop)throw Error('Only this shop owner can configure automatic fulfilment.');
+    return shop;
+  }
+  async invite(user,chat) {
+    if(user!==this.t.owner)throw Error('Only the bot owner can invite a free pilot vendor.');
+    const code=randomBytes(16).toString('hex');
+    this.store.set('freePilotInvite:'+hash(code),{owner:user,expires:this.now()+7*86400000});
+    const bot=await this.t.telegram('getMe',{});
+    if(!/^[A-Za-z0-9_]{5,32}$/.test(bot?.username||''))throw Error('Could not read the bot name. Try creating the invitation again.');
+    return this.t.reply(chat,'Private free-pilot invitation\n\nhttps://t.me/'+bot.username+'?start=freepilot_'+code+
+      '\n\nShare only with your tester. One vendor can use this link within seven days. His access will have no order charges or 20-alert limit. He will connect Jumia and verify WhatsApp himself. Automatic fulfilment needs his one-time hub selection and confirmation.',[button('Billing administration','billingAdmin'),home]);
+  }
+  async redeem(user,chat,code) {
+    const key='freePilotInvite:'+hash(code);
+    this.store.transaction(()=>{
+      const invite=this.store.get(key);
+      if(!invite||invite.owner!==this.t.owner||invite.expires<=this.now()||(invite.usedBy&&invite.usedBy!==user))throw Error('This invitation expired or has already been used. Ask the bot owner for a new one.');
+      if(!invite.usedBy){
+        this.t.billing.grantFreePilot(this.t.owner,user);
+        this.store.set('subscription:'+user,{name:'Community',startedAt:this.now(),expires:null});
+        this.store.set(key,{...invite,usedBy:user,usedAt:this.now()});
+      }
+    });
+    await this.t.menu(user,chat);
+    return this.t.reply(chat,'Welcome to the free pilot. Your order alerts have no charges or credit limit.\n\n1. Connect Jumia.\n2. Settings → WhatsApp alerts: verify your number.\n3. Settings → Automatic fulfilment: choose your hub and enable it.\n\nNew orders will send details and available product images, become Ready to Ship using that hub, and send their shipping-label PDFs to WhatsApp. You still physically pack the goods and take them to the hub.',[button('Connect Jumia','connect'),button('Automatic fulfilment','autoSetup'),home]);
+  }
+  async setup(user,chat,id) {
+    const shops=(await this.t.shops(user)).filter(s=>s.owner===user);
+    if(!id&&shops.length!==1)return this.t.reply(chat,'Automatic fulfilment\nChoose your shop.'+(!shops.length?' Connect Jumia first.':''),[
+      ...shops.map(s=>this.t.choice(user,'autoShop',{shopId:s.id},s.name)),...(!shops.length?[button('Connect Jumia','connect')]:[]),button('⬅️ Back','settings'),home]);
+    const shop=await this.owned(user,id||shops[0].id),config=this.store.get('autoFulfillment:'+shop.id),hub=this.store.get('dropoff:'+shop.id);
+    const enabled=this.configured(shop,config);
+    return this.t.reply(chat,shop.name+'\nAutomatic fulfilment: '+(enabled?'ON':'OFF')+'\nDefault hub: '+(hub?.name||'Not selected')+'\nWhatsApp: '+(this.destination(shop)?'Verified':'Not linked')+
+      '\n\nFor new pending dropship orders: WhatsApp details + available product images → pack in Jumia → Ready to Ship → original PDF labels on WhatsApp. Existing orders are not automatically processed. Physically pack and deliver the goods yourself.\n\nIf a hub is unavailable or a write is unconfirmed, the bot stops that order for review rather than choosing another hub or repeating it.',[
+      this.t.choice(user,'autoHub',{shopId:shop.id},'Choose / change default hub'),
+      this.t.choice(user,enabled?'autoOff':'autoReview',{shopId:shop.id},enabled?'Pause automatic fulfilment':'Review enabling'),
+      this.t.choice(user,'autoStatus',{shopId:shop.id},'Processing history'),button('⬅️ Back','settings'),home]);
+  }
+  async chooseHub(user,chat,id) {
+    const shop=await this.owned(user,id),api=this.t.getApi(shop,user);
+    let checked=0;
+    for await(const page of orderQueuePages(api,{status:'PENDING',size:25,sort:'DESC',start:this.now()-89*86400000,end:this.now()})) {
+      for(const order of page){
+        if(++checked>25)break;
+        if(!uuid.test(order.id)||!orderMightBelong(order,id))continue;
+        const items=await this.items(api,order.id,id);
+        const pending=items.filter(i=>i.status==='PENDING'&&!i.trackingNumber&&String(i.shipmentType).toLowerCase()==='dropshipping');
+        if(!pending.length)continue;
+        const hubs=await this.providers(api,pending);
+        if(!hubs.length)continue;
+        return this.t.reply(chat,shop.name+'\nChoose the default hub. These centres were returned by Jumia for pending order '+(order.number||order.id)+'. Each future order will be checked again. This selection does not pack the current order.',[
+          ...hubs.slice(0,40).map(hub=>this.t.choice(user,'autoHubSave',{shopId:id,hub,orderId:order.id,ids:pending.map(i=>i.id)},hub.name)),this.t.choice(user,'autoShop',{shopId:id},'⬅️ Back'),home]);
+      }
+      if(checked>=25)break;
+    }
+    return this.t.reply(chat,shop.name+'\nJumia hub choices require an eligible pending order. No available centre was found in the first 25 pending orders. When the first order alert arrives, open this screen and choose the hub once. Existing orders remain available for manual fulfilment.',[this.t.choice(user,'autoHub',{shopId:id},'Check hubs again'),this.t.choice(user,'autoShop',{shopId:id},'⬅️ Back'),home]);
+  }
+  async providers(api,items) {
+    const rows=[];
+    for(let n=0;n<items.length;n+=25){
+      const data=await api.request('/orders/shipment-providers',{query:{orderItemId:items.slice(n,n+25).map(i=>i.id)}});
+      if(!Array.isArray(data.orderItems))throw Error('Jumia shipment options are unavailable.');
+      rows.push(...data.orderItems);
+    }
+    const lists=items.map(i=>rows.find(r=>r.id===i.id)?.shipmentProviders||[]);
+    return (lists[0]||[]).filter(h=>uuid.test(h.id)&&lists.every(list=>list.some(o=>o.id===h.id&&!o.requireTrackingCode&&!o.requiredTrackingCode)))
+      .map(h=>({id:h.id,name:h.name||h.id}));
+  }
+  async items(api,id,shopId) {
+    const {items}=await api.items(id);
+    if(!Array.isArray(items)||!items.length||new Set(items.map(i=>i.id)).size!==items.length||items.some(i=>!uuid.test(i.id)||i.shopId?.toLowerCase()!==shopId))throw Error('Order items could not be verified for this shop.');
+    return items;
+  }
+  async handle(user,chat,input,action) {
+    const join=input.match(/^\/start(?:@\w+)? freepilot_([a-f0-9]{32})$/);
+    if(join){await this.redeem(user,chat,join[1]);return true;}
+    if(!action.startsWith('tools:auto'))return false;
+    const [,op,key]=action.split(':');
+    if(op==='autoInvite'){await this.invite(user,chat);return true;}
+    if(op==='autoSetup'){await this.setup(user,chat);return true;}
+    const link=this.t.links.get(key);
+    if(!link||link.user!==user||link.kind!==op||link.expires<=this.now())throw Error('This setup button expired. Open Automatic fulfilment again.');
+    const value=link.value,shop=await this.owned(user,value.shopId);
+    if(op==='autoShop')await this.setup(user,chat,shop.id);
+    else if(op==='autoHub')await this.chooseHub(user,chat,shop.id);
+    else if(op==='autoHubSave'){
+      const api=this.t.getApi(shop,user),items=(await this.items(api,value.orderId,shop.id)).filter(i=>value.ids.includes(i.id)&&i.status==='PENDING'&&!i.trackingNumber);
+      if(items.length!==value.ids.length||!(await this.providers(api,items)).some(h=>h.id===value.hub.id))throw Error('That hub selection changed. Check available hubs again.');
+      const prior=this.store.get('autoFulfillment:'+shop.id);
+      this.store.transaction(()=>{
+        this.store.set('dropoff:'+shop.id,value.hub);
+        if(prior)this.store.set('autoFulfillment:'+shop.id,{...prior,enabled:false});
+      });
+      await this.setup(user,chat,shop.id);
+    }else if(op==='autoReview'){
+      const hub=this.store.get('dropoff:'+shop.id),jid=this.destination(shop);
+      if(!hub||!uuid.test(hub.id))throw Error('Choose your default hub first.');
+      if(!jid)throw Error('Link and verify your WhatsApp number first in Settings → WhatsApp alerts.');
+      if(this.t.writeError(user))throw Error(this.t.writeError(user));
+      await this.t.reply(chat,'Enable automatic fulfilment for '+shop.name+'?\nHub: '+hub.name+'\nWhatsApp ending '+jid.split('@')[0].slice(-4)+
+        '\n\nOnly orders created after confirmation will be processed. New-order details and available images are sent first. Jumia packing and Ready to Ship then run without asking for each order, followed by the shipping-label PDFs. This does not mark an order Shipped. You must physically pack it and deliver it to the hub.',[
+        this.t.choice(user,'autoEnable',{shopId:shop.id,hub,jid},'Enable for future orders'),this.t.choice(user,'autoShop',{shopId:shop.id},'⬅️ Back'),home]);
+    }else if(op==='autoEnable'){
+      const hub=this.store.get('dropoff:'+shop.id),jid=this.destination(shop);
+      if(!hub||hub.id!==value.hub.id||jid!==value.jid||this.t.writeError(user))throw Error('Setup changed. Review the hub and verified number again.');
+      if(!this.configured(shop)){
+        this.store.set('autoFulfillment:'+shop.id,{owner:user,credentialKey:shop.credentialKey,jid,hub,enabled:true,enabledAt:this.now(),revision:randomUUID()});
+        this.t.record(user,shop.id,'Automatic fulfilment enabled',hub.name);
+      }
+      this.t.links.delete(key);await this.setup(user,chat,shop.id);
+    }else if(op==='autoOff'){
+      const prior=this.store.get('autoFulfillment:'+shop.id);
+      if(prior)this.store.set('autoFulfillment:'+shop.id,{...prior,enabled:false});
+      this.t.record(user,shop.id,'Automatic fulfilment paused');await this.setup(user,chat,shop.id);
+    }else if(op==='autoStatus'){
+      const rows=this.jobs().filter(j=>j.shopId===shop.id&&j.owner===user).sort((a,b)=>b.created-a.created).slice(0,10);
+      await this.t.reply(chat,shop.name+'\nAutomatic fulfilment history\n\n'+(rows.map(j=>'Order '+j.number+' · '+({done:'Ready to Ship · labels accepted by WhatsApp',review:'Needs review',cancelled:'Stopped',waiting:'Waiting for WhatsApp alert and images'}[j.phase]||'Processing')+(j.issue?'\n'+j.issue:'')).join('\n\n')||'No future orders have entered this workflow yet.'),[this.t.choice(user,'autoStatus',{shopId:shop.id},'Refresh'),this.t.choice(user,'autoShop',{shopId:shop.id},'⬅️ Back'),home]);
+    }else throw Error('Unknown automatic fulfilment action.');
+    return true;
+  }
+  save(job) { job.updated=this.now();this.store.set(this.key(job.shopId,job.orderId),job); }
+  jobs() { return this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'autoJob:%'").all().map(r=>this.store.get(r.k)).filter(Boolean); }
+  observe(shop,order,items) {
+    const config=this.store.get('autoFulfillment:'+shop.id),created=Date.parse(order.createdAt);
+    if(!this.configured(shop,config)||!Number.isFinite(created)||created<config.enabledAt||created>this.now()+300000||!items.some(i=>i.status==='PENDING'))return;
+    const key=this.key(shop.id,order.id);
+    if(this.store.get(key))return;
+    this.save({shopId:shop.id,owner:shop.owner,orderId:order.id,number:order.number||order.id,revision:config.revision,jid:config.jid,phase:'waiting',created:this.now(),ids:items.map(i=>i.id),photos:[],sentPhotos:[]});
+  }
+  alertSent(shopId,orderId,jid,photos=[]) {
+    const job=this.store.get(this.key(shopId,orderId));
+    if(!job||job.jid!==jid||terminal.has(job.phase))return;
+    job.alertSent=true;job.photos=[...new Set(photos.map(p=>p.photo))];this.save(job);
+  }
+  photoSent(photo,failed=false) {
+    if(!photo.orderId||!photo.shopId)return;
+    const job=this.store.get(this.key(photo.shopId,photo.orderId));
+    if(!job||job.jid!==photo.jid||job.owner!==photo.owner||terminal.has(job.phase))return;
+    if(failed){this.review(job,'The product image could not be sent. Check WhatsApp and fulfil this order manually.');return;}
+    job.sentPhotos=[...new Set([...job.sentPhotos,photo.photo])];this.save(job);
+  }
+  review(job,issue) {
+    job.phase='review';job.issue=issue;delete job.labels;this.store.remove(this.labelsKey(job));this.save(job);
+    this.store.set('supportNotice:auto:'+job.shopId+':'+job.orderId,{user:job.owner,text:'Automatic fulfilment needs attention\nOrder '+job.number+'\n'+issue+'\nOpen Orders to inspect the current state. No packing or Ready to Ship request will be repeated.'});
+    const shop=this.store.get('sellerShop:'+job.shopId);
+    if(shop?.owner===job.owner&&this.destination(shop)===job.jid)this.store.queueNotification('autoReview:'+job.shopId+':'+job.orderId,job.shopId,{owner:job.owner,jid:job.jid,text:shop.name+'\nOrder '+job.number+' · automatic fulfilment stopped\n'+issue+'\nOpen Orders to review.',orderNumber:job.number});
+  }
+  access(job) {
+    const shop=this.store.get('sellerShop:'+job.shopId),config=this.store.get('autoFulfillment:'+job.shopId);
+    if(!shop||shop.owner!==job.owner||!(this.store.get('sellerMembership:'+job.owner)||[]).includes('sellerShop:'+shop.id)||!config?.enabled||config.owner!==job.owner||config.revision!==job.revision||config.credentialKey!==shop.credentialKey||config.jid!==job.jid||this.destination(shop)!==job.jid||this.store.get('dropoff:'+shop.id)?.id!==config.hub.id||this.t.writeError(job.owner))throw Error('Automatic setup, access, number or hub changed.');
+    return {shop,config,api:this.t.getApi(shop,job.owner)};
+  }
+  async step(job) {
+    let context;
+    try{context=this.access(job);}catch{job.phase='cancelled';job.issue='Setup or access changed; review this order manually.';delete job.labels;this.store.remove(this.labelsKey(job));this.save(job);return;}
+    const {shop,config,api}=context;
+    if(!this.t.wa?.online)return;
+    if(!job.alertSent||job.photos.some(p=>!job.sentPhotos.includes(p)))return;
+    let items=await this.items(api,job.orderId,job.shopId);
+    if(items.length!==job.ids.length||items.some(i=>!job.ids.includes(i.id)||!['PENDING','READY_TO_SHIP'].includes(i.status)||String(i.shipmentType).toLowerCase()!=='dropshipping'))return this.review(job,'The order changed, was cancelled, or contains items requiring manual fulfilment.');
+    if(job.phase==='waiting'){
+      if(items.some(i=>i.status!=='PENDING'||i.trackingNumber))return this.review(job,'This order was already packed or updated outside this workflow.');
+      if(!(await this.providers(api,items)).some(h=>h.id===config.hub.id))return this.review(job,'Your saved hub is unavailable for this order or needs a manual tracking code. Choose a hub manually.');
+      this.access(job);job.phase='pack-attempted';job.attemptedAt=this.now();this.save(job);
+      try{await api.request('/orders/pack',{method:'POST',body:{orderItems:job.ids.map(id=>({id,shipmentProviderId:config.hub.id}))}});}catch{/* Outcome resolved by readback only. */}
+      items=await this.items(api,job.orderId,job.shopId);
+    }
+    if(items.some(i=>!['PENDING','READY_TO_SHIP'].includes(i.status)))return this.review(job,'Order status changed during packing. Inspect it before any further action.');
+    if(job.phase==='pack-attempted'){
+      if(!items.every(i=>i.trackingNumber)){
+        if(this.now()-job.attemptedAt>300000)this.review(job,'Packing could not be confirmed after five minutes. Inspect the order before any manual retry.');
+        return;
+      }
+      if(items.some(i=>i.shipmentProviderId&&i.shipmentProviderId!==config.hub.id))return this.review(job,'The package hub does not match the saved hub.');
+      const pending=items.filter(i=>i.status==='PENDING');
+      this.access(job);job.phase='ready-attempted';job.attemptedAt=this.now();this.save(job);
+      if(pending.length)try{await api.request('/orders/ready-to-ship',{method:'POST',body:{orderItemIds:pending.map(i=>i.id)}});}catch{/* Never repeat an uncertain mutation. */}
+      items=await this.items(api,job.orderId,job.shopId);
+    }
+    if(job.phase==='ready-attempted'){
+      if(!items.every(i=>i.status==='READY_TO_SHIP'&&i.trackingNumber)){
+        if(this.now()-job.attemptedAt>300000)this.review(job,'Ready to Ship could not be confirmed after five minutes. Inspect the order before any manual retry.');
+        return;
+      }
+      job.phase='labels';this.save(job);
+    }
+    if(job.phase==='labels'){
+      if(!items.every(i=>i.status==='READY_TO_SHIP'&&i.trackingNumber))return this.review(job,'Order status changed before labels could be delivered.');
+      if(!job.labels){
+        this.access(job);
+        const result=await api.request('/orders/print-labels',{method:'POST',body:{orderItemIds:job.ids}}),labels=result.success?.labels;
+        const tracking=[...new Set(items.map(i=>i.trackingNumber))];
+        if(!Array.isArray(labels)||tracking.some(n=>!labels.some(l=>l.trackingNumber===n)))throw Error('Jumia has not returned all package labels yet.');
+        if(labels.reduce((n,l)=>n+(typeof l.label==='string'?l.label.length:0),0)>32000000)throw Error('Shipping labels exceed the delivery size limit. Download them individually from Orders.');
+        const prepared=tracking.map(number=>{
+          const label=labels.find(l=>l.trackingNumber===number),ids=items.filter(i=>i.trackingNumber===number).map(i=>i.id),returned=label.orderItemIds||label.orderItems;
+          if(returned&&(!Array.isArray(returned)||returned.some(id=>!ids.includes(id))||ids.some(id=>!returned.includes(id))))throw Error('Shipping label items do not match this package.');
+          if(typeof label.label!=='string'||label.label.length>25000000||Buffer.from(label.label,'base64').subarray(0,5).toString()!=='%PDF-')throw Error('Jumia did not return a valid PDF shipping label.');
+          return {tracking:number,pdf:label.label,sent:false};
+        });
+        this.store.transaction(()=>{this.store.set(this.labelsKey(job),prepared);job.labels=prepared.map(({tracking,sent})=>({tracking,sent}));this.save(job);});
+      }
+      for(const label of job.labels){
+        if(label.sent)continue;
+        this.access(job);
+        const fresh=await this.items(api,job.orderId,job.shopId);
+        if(fresh.length!==job.ids.length||fresh.some(i=>!job.ids.includes(i.id)||i.status!=='READY_TO_SHIP')||!fresh.some(i=>i.trackingNumber===label.tracking))return this.review(job,'Order or package status changed before sending the label.');
+        this.access(job);
+        const cached=this.store.get(this.labelsKey(job))?.find(l=>l.tracking===label.tracking);
+        if(!cached?.pdf)throw Error('Saved label is unavailable. Open Orders to download it manually.');
+        await this.t.wa.sendDocument(Buffer.from(cached.pdf,'base64'),String(label.tracking).replace(/[^a-z0-9_-]/gi,'').slice(0,80)+'-shipping-label.pdf',shop.name+'\nOrder '+job.number+' · Ready to Ship\nHub: '+config.hub.name+'\nTracking: '+label.tracking+'\nPack the goods and take them to this hub.',job.jid);
+        this.store.transaction(()=>{label.sent=true;this.save(job);const remaining=(this.store.get(this.labelsKey(job))||[]).filter(l=>l.tracking!==label.tracking);if(remaining.length)this.store.set(this.labelsKey(job),remaining);else this.store.remove(this.labelsKey(job));});
+      }
+      job.phase='done';delete job.labels;this.store.remove(this.labelsKey(job));this.save(job);this.t.record(job.owner,job.shopId,'Automatic Ready to Ship and WhatsApp labels',job.number);
+    }
+  }
+  async tick() {
+    if(this.running)return;this.running=true;
+    try{
+      const jobs=this.jobs().filter(j=>!terminal.has(j.phase)&&(!j.retryAt||j.retryAt<=this.now())),seen=new Set();
+      const start=jobs.length?(this.offset||0)%jobs.length:0,ordered=[...jobs.slice(start),...jobs.slice(0,start)];
+      for(const job of ordered.slice(0,10)){
+        if(seen.has(job.owner))continue;seen.add(job.owner);
+        try{await this.step(job);job.failures=0;delete job.retryAt;this.save(job);}
+        catch{job.failures=(job.failures||0)+1;job.retryAt=this.now()+Math.min(300000,30000*2**Math.min(job.failures,4));this.save(job);
+          if(job.failures===5)this.store.set('supportNotice:auto-retry:'+job.shopId+':'+job.orderId,{user:job.owner,text:'Automatic fulfilment is waiting for Jumia or WhatsApp\nOrder '+job.number+'\nCurrent step: '+job.phase+'\nThe saved step will be checked again. Unconfirmed packing or Ready to Ship writes are not repeated.'});}
+      }
+      this.offset=start+1;
+    }finally{this.running=false;}
+  }
+}

@@ -930,6 +930,7 @@ async function scanSellerAlerts() {
             }
             const currentShop = store.get('sellerShop:' + id);
             if (currentShop?.owner !== shop.owner) throw Error('Shop ownership changed during discovery');
+            sellerTools.autoFulfillment.observe(shop,order,items);
             const observation=observeShipment(store,shop,order.id,order.number||order.id,items);
             const statuses = [...new Set(items.map(item => String(item.status || '').toUpperCase().replaceAll('-', '_')).filter(Boolean))];
             const active = statuses.some(status => ['PENDING', 'READY_TO_SHIP'].includes(status));
@@ -1020,7 +1021,8 @@ async function deliverSellerNotifications() {
         store.completeNotification(notice.id);
         sellerTools.billing.finish(billing);
         const photos = store.get('whatsappPhotoQueue') || [];
-        store.set('whatsappPhotoQueue', [...photos, ...(notice.payload.photos || []).map(photo => ({ ...photo, jid: recipient.jid, shopId: notice.tenant, owner: current.owner, attempts: 0 }))]);
+        store.set('whatsappPhotoQueue', [...photos, ...(notice.payload.photos || []).map(photo => ({ ...photo, jid: recipient.jid, shopId: notice.tenant, owner: current.owner, orderId:notice.payload.billing?.orderId, attempts: 0 }))]);
+        if(notice.payload.billing?.orderId&&!['status','cancellation'].includes(notice.payload.billing.kind))sellerTools.autoFulfillment.alertSent(notice.tenant,notice.payload.billing.orderId,recipient.jid,notice.payload.photos);
       });
       operations.success('sellerAlertDelivery');
       console.log('WhatsApp seller alert accepted');
@@ -1762,11 +1764,12 @@ async function deliverOrderPhotos() {
         store.get('sellerAlert:account:' + telegramOwner)?.jid || c.ownerPhone + '@s.whatsapp.net';
       if ((!photo.owner || store.get('sellerShop:' + photo.shopId)?.owner === photo.owner) && (!photo.jid || photo.jid === current) && (photo.shopId || !store.get('legacyAlertsDisabled'))) {
         await wa.sendPhoto(photo.photo, photo.caption, photo.jid || current);
+        sellerTools.autoFulfillment.photoSent(photo);
       }
     }
     catch {
       if (photo.attempts < 4) retry = { ...photo, attempts: photo.attempts + 1 };
-      else console.error('WhatsApp order photo exhausted retries');
+      else {console.error('WhatsApp order photo exhausted retries');sellerTools.autoFulfillment.photoSent(photo,true);}
     }
     const pending = store.get('whatsappPhotoQueue') || [];
     store.set('whatsappPhotoQueue', [...pending.slice(1), ...(retry ? [retry] : [])]);
@@ -1822,6 +1825,7 @@ async function tick() {
     service('ownerAlerts',async()=>{if(wa.online)await deliverOrderNotices();});
     service('orderUpdates',scanShipmentWatches);
     service('sellerAlerts',scanSellerAlerts);service('sellerDelivery',deliverSellerNotifications);
+    service('automaticFulfilment',()=>sellerTools.autoFulfillment.tick());
     service('stockWatches',scanStockWatches);service('sellerTools',()=>sellerTools.tick());
   }else service('ownerAlerts',async()=>{if(wa.online)await monitor.deliver();});
   service('photos',async()=>{if(wa.online)await deliverOrderPhotos();});

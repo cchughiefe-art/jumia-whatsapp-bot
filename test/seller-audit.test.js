@@ -36,6 +36,33 @@ const owner = '100';
 
 const menuCallback=(action,messageId=70,update=1,who=user)=>({update_id:update,callback_query:{id:'callback-'+update,from:{id:who},data:action,message:{message_id:messageId,text:'Existing bot menu',chat:{id:who,type:'private'}}}});
 
+test('new-order discovery delivers WhatsApp details and image before automatic exact-hub fulfilment and PDF',async t=>{
+  const h=harness(t);h.connect(shopA,'Pilot shop');const {store,sellerTools,wa}=h.app;
+  const jid='2348111111111@s.whatsapp.net';let status='PENDING',tracking;
+  const enabledAt=Date.now()-1000,createdAt=new Date().toISOString(),pdf=Buffer.from('%PDF-1.4\nShipping fixture').toString('base64');
+  sellerTools.billing.grantFreePilot(owner,user);
+  store.set('sellerAlert:account:'+user,{jid});store.set('sellerAlert:'+shopA,{jid});
+  store.set('dropoff:'+shopA,{id:providerId,name:'Alaba'});
+  store.set('autoFulfillment:'+shopA,{owner:user,credentialKey:'sellerCredential:'+user,jid,hub:{id:providerId,name:'Alaba'},enabled:true,enabledAt,revision:'test-revision'});
+  const document=[];wa.sendDocument=async(...args)=>document.push(args);
+  h.setHandler((url,options)=>{
+    if(url.pathname==='/shops')return Response.json({shops:[]});
+    if(url.pathname==='/orders')return Response.json({orders:[{id:orderId,number:'AUTO-1',shopIds:[shopA],status,createdAt}]});
+    if(url.pathname==='/orders/items')return Response.json({orderId,items:[{...item(),product:{...item().product,imageUrl:'https://ng.jumia.is/fixture.jpg'},status,trackingNumber:tracking,shipmentProviderId:tracking?providerId:undefined}]});
+    if(url.pathname==='/orders/shipment-providers')return Response.json({orderItems:[{id:itemId,shipmentProviders:[{id:providerId,name:'Alaba'}]}]});
+    if(url.pathname==='/orders/pack'){assert.equal(JSON.parse(options.body).orderItems[0].shipmentProviderId,providerId);tracking='AUTO-TRACK';return Response.json({success:{}});}
+    if(url.pathname==='/orders/ready-to-ship'){status='READY_TO_SHIP';return Response.json({success:{}});}
+    if(url.pathname==='/orders/print-labels')return Response.json({success:{labels:[{trackingNumber:tracking,orderItemIds:[itemId],label:pdf}]}});
+    throw Error('Unexpected path '+url.pathname);
+  });
+  await h.app.scanSellerAlerts();assert.ok(h.sent.some(m=>m.text?.includes('AUTO-1')));
+  await sellerTools.autoFulfillment.tick();assert.equal(h.calls.filter(c=>c.url.pathname==='/orders/pack').length,0);
+  await h.app.deliverOrderPhotos();assert.ok(h.sent.some(m=>m.photo));
+  await sellerTools.autoFulfillment.tick();assert.equal(status,'READY_TO_SHIP');assert.equal(document.length,1);assert.equal(document[0][3],jid);
+  assert.equal(store.get('autoJob:'+shopA+':'+orderId).phase,'done');assert.equal(sellerTools.billing.balance(user).used,0);
+  await h.app.scanSellerAlerts();await sellerTools.autoFulfillment.tick();assert.equal(h.calls.filter(c=>c.url.pathname==='/orders/pack').length,1);assert.equal(document.length,1);
+});
+
 test('Telegram photo updates attach a private invoice receipt and only its owner or platform owner can view it',async t=>{
   const h=harness(t);h.connect(shopA,'Shop A');const tools=h.app.sellerTools,b=tools.billing;
   b.saveBank(owner,'Test Bank | 0123456789 | Test Owner');b.enable(owner);b.account(user);

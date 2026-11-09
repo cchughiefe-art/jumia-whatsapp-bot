@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 
 // Back re-renders a permitted navigation route. It never replays a write,
 // verification-code send, delete, packing confirmation, or feed submission.
-const toolReads = new Set(['home','settings','health','review','reconcile','summary','support','connect','disconnect','demo','orderMenu','orders','pending','ready','shipped','delivered','failed','cancelled','returned','catalog','catalogList','product','catalogResume','search','staff','dropoff','schedule','labels','labelCenter','history','alertHistory','help','tickets','plans','admin','privacy','whatsapp','verify','feed']);
+const toolReads = new Set(['autoSetup','autoShop','autoHub','autoStatus','home','settings','health','review','reconcile','summary','support','connect','disconnect','demo','orderMenu','orders','pending','ready','shipped','delivered','failed','cancelled','returned','catalog','catalogList','product','catalogResume','search','staff','dropoff','schedule','labels','labelCenter','history','alertHistory','help','tickets','plans','admin','privacy','whatsapp','verify','feed']);
 const sellerReads = new Set(['shops','open','orders','page','item','stockStatus']);
 const home = route => ['home:menu','tools:home','/start','/menu','/tools','/cancel'].includes(route);
 export function navigationRoute(action = '') {

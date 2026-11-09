@@ -6,6 +6,7 @@ import { arrangeLabels } from './label-layouts.js';
 import { apiDate } from './jumia.js';
 import { Billing, freeTrialOrders } from './billing.js';
 import { BillingUI } from './billing-ui.js';
+import { AutoFulfillment } from './auto-fulfillment.js';
 
 const digest = text => createHash('sha256').update(text).digest('hex');
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -19,6 +20,7 @@ export class SellerTools {
     Object.assign(this, deps); this.catalog = new ProductManager(this); this.flows = new Map(); this.links = new Map(); this.nextCheck = 0; this.feedOffset = 0;
     this.billing = new Billing(this.store, this.owner);
     this.billingUI = new BillingUI(this);
+    this.autoFulfillment = new AutoFulfillment(this);
     if (!this.store.get('serviceBillingMigrated')) {
       this.store.transaction(() => {
         for (const { k } of this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerMembership:%'").all()) {
@@ -101,14 +103,14 @@ export class SellerTools {
   async menu(user, chat) {
     this.flows.delete(user);
     const shops = await this.shops(user);
-    if (!shops.length) return this.reply(chat, '🏪 Welcome to your seller dashboard\n\nConnect your first Jumia shop to manage orders and products here.\n\nNew vendors get '+freeTrialOrders+' free order alerts after connecting an eligible shop. One order covers Telegram and WhatsApp together. No payment needed to test.\n\n1. Try the sample demo\n2. Connect your Jumia shop\n3. Optionally link WhatsApp\n\nThe demo uses sample data and does not change your store.', [
+    if (!shops.length) return this.reply(chat, '🏪 Welcome to your seller dashboard\n\nConnect your first Jumia shop to manage orders and products here.\n\n'+(this.billing.account(user).freePilot?'Free pilot: no order charges or credit limit. Connect Jumia, link WhatsApp, then choose Automatic fulfilment in Settings.':'New vendors get '+freeTrialOrders+' free order alerts after connecting an eligible shop. One order covers Telegram and WhatsApp together. No payment needed to test.')+'\n\nThe demo uses sample data and does not change your store.', [
       row('👀 Try the free demo', 'demo'), row('🔗 Connect my shop', 'connect'), row('💳 Free trial and pricing', 'billing'), row('💬 Get help', 'support')
     ]);
     const owned = shops.filter(shop => shop.owner === user);
     const account=owned.length?this.billing.startTrial(user):undefined;
     const trial=owned.length?this.billing.trial(user):undefined;
     const wallet=owned.length?this.billing.balance(user):undefined;
-    const credits=account?.mode==='credits'?'\n'+(trial.granted?'Free trial: '+trial.available+'/'+trial.granted+' free order alerts left'+(trial.held?' · '+trial.held+' reserved':''):trial.eligible?'Free trial starts after connecting an eligible shop.':account.trial?'Free trial already claimed.':'Standard order-credit account.')+'\nTotal order credits: '+wallet.available+' available'+(wallet.available===0?' · top-up needed for new alerts':'')+'\nCancellation updates are free. No automatic payments.':'';
+    const credits=account?.freePilot?'\nFree pilot: no order charges or credit limit.':account?.mode==='credits'?'\n'+(trial.granted?'Free trial: '+trial.available+'/'+trial.granted+' free order alerts left'+(trial.held?' · '+trial.held+' reserved':''):trial.eligible?'Free trial starts after connecting an eligible shop.':account.trial?'Free trial already claimed.':'Standard order-credit account.')+'\nTotal order credits: '+wallet.available+' available'+(wallet.available===0?' · top-up needed for new alerts':'')+'\nCancellation updates are free. No automatic payments.':'';
     const name = shops.length === 1 ? shops[0].name : shops.length + ' connected shops';
     const role = owned.length === shops.length ? 'Shop owner' : owned.length ? 'Owner and staff access' : shops.every(shop => shop.staff?.[user] === 'viewer') ? 'View-only access' : 'Packing staff access';
     const alerts = owned.length ? '\nWhatsApp alerts: ' + ((this.store.get('sellerAlert:account:' + user)?.jid || (user === this.owner && this.config.ownerPhone)) ? (this.wa?.online ? 'Connected' : 'Connection needs attention') : 'Not linked yet') : '';
@@ -148,7 +150,7 @@ export class SellerTools {
     const shops = await this.shops(user), owns = shops.some(shop => shop.owner === user);
     return this.reply(chat, '⚙️ Settings\n\nManage your connections and preferences.', [
       ...(owns ? [row('📱 WhatsApp alerts', 'whatsapp'), row('🔔 Summaries and reminders', 'schedule'), row('👥 Staff access', 'staff'), row('📍 Preferred drop-off centre', 'dropoff')] : []),
-      ...(owns ? [row('💳 Billing and order credits', 'billing'), row('⚠️ Operations needing review', 'review')] : []),
+      ...(owns ? [row('📦 Automatic fulfilment', 'autoSetup'), row('💳 Billing and order credits', 'billing'), row('⚠️ Operations needing review', 'review')] : []),
       row('🩺 Connection status', 'health'), row('Privacy and delete account', 'privacy'),
       ...(owns ? [row('🔗 Connect another shop', 'connect'), row('Disconnect a shop', 'disconnect')] : []),
       ...(owns&&this.billing.account(user).mode==='free'&&((this.store.get('subscription:'+user)?.name||'Community')!=='Community'||Object.keys(this.store.get('servicePlans')||{}).length)?[row('My service plan','plans')]:[]),
@@ -362,6 +364,8 @@ export class SellerTools {
         this.store.set('sellerMembership:' + person, (this.store.get('sellerMembership:' + person) || []).filter(key => key !== 'sellerShop:' + id));
       }
       for (const person of [user,...Object.keys(shop.staff || {})]) this.store.set('labelSheet:' + person,(this.store.get('labelSheet:' + person)||[]).filter(label=>label.shopId!==id));
+      this.store.remove('autoFulfillment:'+id);
+      for(const {k}of this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'autoJob:%'").all())if(this.store.get(k)?.shopId===id){const job=this.store.get(k);this.store.remove('autoLabels:'+id+':'+job.orderId);this.store.remove(k);}
       this.store.remove('sellerShop:' + id); this.store.remove('sellerAlert:' + id);
       this.store.set('sellerAlertShops', (this.store.get('sellerAlertShops') || []).filter(value => value !== id));
       const otherShops = this.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'sellerShop:%'").all().map(row => this.store.get(row.k));
@@ -476,11 +480,13 @@ export class SellerTools {
     const dashboardNav = !legacyStaff && (['/start','/menu','/tools','/cancel'].includes(input) || action === 'home:menu' || action === 'home:setup');
     const newStart = (/^\/start(?:\s|$)/.test(input) || action === 'home:menu') && user !== this.owner &&
       !legacyStaff && !(this.store.get('sellerMembership:' + user) || []).length;
-    if (!toolAction && !join && !command && !newStart && !dashboardNav && !(flow && !action && !input.startsWith('/')) && input !== '/tools') return false;
+    const freePilotJoin=/^\/start(?:@\w+)? freepilot_[a-f0-9]{32}$/.test(input);
+    if (!toolAction && !join && !command && !newStart && !dashboardNav && !freePilotJoin && !(flow && !action && !input.startsWith('/')) && input !== '/tools') return false;
     if (updateId !== undefined && !this.store.acceptMessage('telegram:' + updateId)) return true;
     if (toolAction) this.flows.delete(user);
     if (action && callbackId) await this.telegram('answerCallbackQuery', { callback_query_id: callbackId }).catch(() => {});
     try {
+      if(await this.autoFulfillment.handle(user,chat,input,action))return true;
       if(await this.billingUI.handle(user,chat,input,action,message))return true;
       if (join) { await this.join(user, chat, join[1]); return true; }
       if (newStart || dashboardNav) { if(input==='/cancel')this.cancel?.(user);await this.menu(user, chat); return true; }

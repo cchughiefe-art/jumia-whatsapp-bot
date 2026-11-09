@@ -42,6 +42,7 @@ export function eraseSeller(store, user) {
       );
     }
     for (const { k } of store.db.prepare("SELECT k FROM kv").all()) {
+      if(k.startsWith("freePilotInvite:")&&store.get(k)?.usedBy===user){store.remove(k);continue;}
       if(k.startsWith("bulk:"+user+":")){store.remove(k);continue;}
       if(k.startsWith("staff:")){store.set(k,(store.get(k)||[]).filter(member=>member.id!==user));continue;}
       if (
@@ -64,7 +65,7 @@ export function eraseSeller(store, user) {
       )
         store.remove(k);
       else if (
-        ["sellerAlert:", "shipment:", "shipmentEvent:", "dropoff:", "sellerAlertSent:", "sellerOrderDiscovery:", "sellerOrderTelegram:", "cancelledAlert:", "cancellationDone:"].some(
+        ["sellerAlert:", "shipment:", "shipmentEvent:", "dropoff:", "autoFulfillment:", "autoJob:", "autoLabels:", "sellerAlertSent:", "sellerOrderDiscovery:", "sellerOrderTelegram:", "cancelledAlert:", "cancellationDone:"].some(
           (prefix) =>
             [...ownedIds].some(
               (id) => k === prefix + id || k.startsWith(prefix + id + ":"),
