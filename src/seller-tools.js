@@ -103,7 +103,7 @@ export class SellerTools {
   async menu(user, chat) {
     this.flows.delete(user);
     const shops = await this.shops(user);
-    if (!shops.length) return this.reply(chat, '🏪 Welcome to your seller dashboard\n\nConnect your first Jumia shop to manage orders and products here.\n\n'+(this.billing.account(user).freePilot?'Free pilot: no order charges or credit limit. Connect Jumia, link WhatsApp, then choose Automatic fulfilment in Settings.':'New vendors get '+freeTrialOrders+' free order alerts after connecting an eligible shop. One order covers Telegram and WhatsApp together. No payment needed to test.')+'\n\nThe demo uses sample data and does not change your store.', [
+    if (!shops.length) return this.reply(chat, '🏪 Welcome to your seller dashboard\n\nConnect your first Jumia shop to manage orders and products here.\n\n'+(this.billing.account(user).freePilot?'Free pilot: no order charges or credit limit. Connect Jumia, link WhatsApp, then choose Automatic fulfilment in Settings.':'New vendors get '+freeTrialOrders+' free order alerts after connecting an eligible shop. One order covers Telegram and WhatsApp together. No payment needed to test.')+'\n\nThe demo uses sample data and does not change your store. The bot owner can see your Telegram profile, setup progress and last bot activity to help with onboarding.', [
       row('👀 Try the free demo', 'demo'), row('🔗 Connect my shop', 'connect'), row('💳 Free trial and pricing', 'billing'), row('💬 Get help', 'support')
     ]);
     const owned = shops.filter(shop => shop.owner === user);
@@ -451,7 +451,7 @@ export class SellerTools {
     const open = (this.store.get('supportTickets') || []).filter(entry => entry.status === 'open').length;
     return this.reply(chat, 'Admin overview\nSeller/staff accounts ' + memberships.length + '\nConnected shops ' + shops.length +
       '\nOpen support requests ' + open + '\nQueued updates ' + this.store.db.prepare("SELECT COUNT(*) n FROM kv WHERE k LIKE 'serviceNotice:%' OR k LIKE 'supportNotice:%'").get().n + '\nPending owner notices ' + this.store.db.prepare('SELECT COUNT(*) n FROM outbox').get().n + '\nWhatsApp ' + (this.wa.online ? 'connected' : 'offline') +
-      '\n\n/plan_set NAME SHOP_LIMIT STAFF_LIMIT DAYS PRICE_NGN\n/default_plan NAME\n/grant_plan TELEGRAM_ID NAME\n/reply_ticket TICKET_ID MESSAGE\n/close_ticket TICKET_ID', [row('Billing administration','billingAdmin'), row('Support inbox', 'tickets'), home]);
+      '\n\n/plan_set NAME SHOP_LIMIT STAFF_LIMIT DAYS PRICE_NGN\n/default_plan NAME\n/grant_plan TELEGRAM_ID NAME\n/reply_ticket TICKET_ID MESSAGE\n/close_ticket TICKET_ID', [row('👥 Vendor onboarding','vendors:all:0'), row('Billing administration','billingAdmin'), row('Support inbox', 'tickets'), home]);
   }
   async demo(chat, step = 'home') {
     const text = { home: 'Demo shop\nSample data for a prospective seller. Choose a task to try.',
@@ -528,7 +528,7 @@ export class SellerTools {
       else if (operation === 'settings') await this.settings(user, chat);
       else if (operation === 'alertHistory') await this.alertHistory(user, chat, /^\d{1,5}$/.test(key || '') ? Number(key) : 0);
       else if (operation === 'privacy') {
-        await this.reply(chat,'Privacy and live-data deletion\nDisconnect removes a shop connection. Delete account also removes your live bot drafts, cached labels, alerts and memberships. It does not delete Jumia listings or orders. Resolve any remaining paid order-credit balance before deletion; unused free trial and gift credits are forfeited. Live billing records are removed; hashed payment-reference, gift-confirmation and trial-claim markers remain to prevent duplicate credit or repeated trials. Security audit records are retained for 180 days; backup snapshots expire separately after 14 automatic snapshots. Previously sent Telegram/WhatsApp messages cannot be recalled by this deletion.',[...(user!==this.owner?[this.choice(user,'eraseAccount',{},'Delete my live bot account')]:[]),home]);
+        await this.reply(chat,'Privacy and live-data deletion\nDisconnect removes a shop connection. Delete account also removes your live bot drafts, cached labels, alerts and memberships. It does not delete Jumia listings or orders. Resolve any remaining paid order-credit balance before deletion; unused free trial and gift credits are forfeited. Your Telegram profile and onboarding progress are visible only to the bot owner for setup support and are removed by Delete account. Live billing records are removed; hashed payment-reference, gift-confirmation and trial-claim markers remain to prevent duplicate credit or repeated trials. Security audit records are retained for 180 days; backup snapshots expire separately after 14 automatic snapshots. Previously sent Telegram/WhatsApp messages cannot be recalled by this deletion.',[...(user!==this.owner?[this.choice(user,'eraseAccount',{},'Delete my live bot account')]:[]),home]);
       } else if (operation === 'eraseAccount') {
         const link=this.links.get(key);if(user===this.owner||!link||link.user!==user||link.kind!=='eraseAccount'||link.expires<=Date.now())throw Error('Deletion link expired.');
         const code=this.store.stage(user,{kind:'eraseAccount'});

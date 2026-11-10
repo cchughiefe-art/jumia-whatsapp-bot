@@ -21,6 +21,7 @@ import { Jumia, apiDate } from '../src/jumia.js';
 import { Commands } from '../src/commands.js';
 import { Monitor } from '../src/monitor.js';
 import { createOnboarding } from '../src/onboarding.js';
+import { VendorProgress } from '../src/vendor-progress.js';
 import { SellerTools } from '../src/seller-tools.js';
 
 const shopA = '11111111-1111-1111-1111-111111111111';
@@ -562,7 +563,7 @@ function harness(t, realLimiter = false) {
     async sendPhoto(photo, caption, jid = '2348000000000@s.whatsapp.net') { sent.push({ photo, caption, jid }); }
   }
   context = vm.createContext({
-    BulkFulfillment, CancellationAlerts, TelegramPanels, editFailure, AsyncLocalStorage, Navigation, orderMightBelong, verifiedOrder, orderQueuePages, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, SellerTools, randomUUID, randomInt, createHash,
+    BulkFulfillment, CancellationAlerts, TelegramPanels, editFailure, AsyncLocalStorage, Navigation, orderMightBelong, verifiedOrder, orderQueuePages, uploadSnapshot, TenantExecutor, Supervisor, shipmentStatuses, observeShipment, shipmentDetails, Operations, failureCode, authorizeOperations, verifiedBackup, Store, Jumia: Client, Commands, Monitor, createOnboarding, VendorProgress, SellerTools, randomUUID, randomInt, createHash,
     resolve, apiDate, URL, Buffer, FormData, Blob, AbortSignal, AbortController,
     fetch: fetcher, delay: async () => {}, WhatsApp: WA,
     console: { error: (...args) => logs.push(args), log: () => {} },
@@ -1725,3 +1726,17 @@ test('failed order searches show partial results or an unavailable state instead
   assert.match(body.text,/could not be fully checked/);assert.doesNotMatch(body.text,/No matching orders/);
 });
 
+
+test('Telegram records new private users and routes vendor progress only to the platform owner',async t=>{
+  const h=harness(t);
+  const update=(id,who,text)=>({update_id:id,message:{message_id:id,from:{id:who,first_name:who===user?'Vendor profile':'Account',username:who===user?'vendor_profile':undefined},chat:{id:who,type:'private'},text}});
+  await h.app.processTelegramUpdate(update(801,user,'/start'));
+  assert.equal(h.app.store.get('vendorProgress:'+user).firstName,'Vendor profile');
+  await h.app.processTelegramUpdate(update(802,owner,'/vendors'));
+  assert.ok(h.replies.some(r=>/Vendor profile/.test(r.body.text||'')&&String(r.body.chat_id)===owner));
+  await h.app.processTelegramUpdate(menuCallback('tools:vendors:user:'+user+':all:0',70,803,other));
+  assert.ok(h.replies.some(r=>/Only the bot owner/.test(r.body.text||'')&&String(r.body.chat_id)===other));
+  assert.ok(!h.replies.some(r=>/Name: Vendor profile/.test(r.body.text||'')&&String(r.body.chat_id)===other));
+  await h.app.processTelegramUpdate(menuCallback('tools:connect',70,804,user));
+  assert.equal(h.app.store.get('vendorProgress:'+user).stage,'credentials');
+});

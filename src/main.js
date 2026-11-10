@@ -10,6 +10,7 @@ import { shipmentStatuses, observeShipment, shipmentDetails } from './shipments.
 import { Operations, failureCode, authorizeOperations, verifiedBackup, operationsHandler } from './operations.js';
 import { randomUUID, randomInt, createHash } from 'node:crypto';
 import { createOnboarding } from './onboarding.js';
+import { VendorProgress } from './vendor-progress.js';
 import { SellerTools } from './seller-tools.js';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
@@ -53,10 +54,11 @@ const onboarding = createOnboarding(store, c.shopId, async () => {
   }
   if (!reserved.size) throw new Error('Existing owner shops could not be verified');
   return reserved;
-}, (user, shopId) => sellerTools.canConnect(user, shopId));
+}, (user, shopId) => sellerTools.canConnect(user, shopId), (...args) => vendorProgress.mark(...args));
 
 const telegramToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
 const telegramOwner = process.env.TELEGRAM_OWNER_ID?.trim();
+const vendorProgress = new VendorProgress(store, telegramOwner);
 const telegramEnabled = Boolean(telegramToken && /^[1-9]\d*$/.test(telegramOwner || ''));
 if (Boolean(telegramToken || telegramOwner) && !telegramEnabled) {
   console.error('Telegram requires both TELEGRAM_BOT_TOKEN and a numeric TELEGRAM_OWNER_ID');
@@ -825,7 +827,9 @@ async function configureSellerAlerts(chat, shop, operation, input) {
 async function configureAccountAlerts(user, chat, operation, input) {
   const account = { id: 'account:' + user, name: 'All your connected shops' };
   try {
-    return await configureSellerAlerts(chat, account, operation, input);
+    const result=await configureSellerAlerts(chat, account, operation, input);
+    if(operation!=='alerts')vendorProgress.whatsapp(user,result?.status);
+    return result;
   } finally {
     const setting = store.get('sellerAlert:' + account.id);
     store.transaction(() => {
@@ -1289,6 +1293,7 @@ async function processTelegramUpdate(incoming) {
     action = navigation.follow(user,action);
     incoming = {...incoming,callback_query:{...callback,data:action}};
   }
+  vendorProgress.observe(callback?.from || message.from, {started:/^\/start(?:@\w+)?(?:\s|$)/.test(action),demo:action.startsWith('tools:demo'),whatsappStep:action==='tools:whatsapp'?'number':['tools:verify','tools:resendVerify'].includes(action)?'code':undefined});
   const context=navigation.enter(user,action);
   if(callback&&typeof message.text==='string'&&Number.isInteger(message.message_id))context.messageId=message.message_id;
   else if(!callback&&sellerTools.flows.has(user)&&!action.startsWith('/'))context.messageId=store.get('telegramMenu:'+user)?.messageId;
@@ -1308,6 +1313,12 @@ async function processTelegramUpdateBody(incoming) {
         }
         operations.success('telegram');
         const owner = user === telegramOwner;
+        if ((!callback && /^\/vendors(?:@\w+)?$/.test(message.text?.trim() || '')) || callback?.data?.startsWith('tools:vendors')) {
+          if (!store.acceptMessage('telegram:' + update.update_id)) continue;
+          if (callback) await telegram('answerCallbackQuery', {callback_query_id:callback.id}).catch(()=>{});
+          await vendorProgress.handle(user,message.chat.id,callback?.data?.replace(/^tools:vendors:?/,'')||'all:0',telegramReply);
+          continue;
+        }
         if(callback?.data?.startsWith('panel:page:')) {
           if(!store.acceptMessage('telegram:'+update.update_id))continue;
           await telegram('answerCallbackQuery',{callback_query_id:callback.id}).catch(()=>{});
