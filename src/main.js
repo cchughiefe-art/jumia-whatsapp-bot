@@ -93,8 +93,8 @@ async function telegram(method, body) {
 }
 
 const telegramProfile = {
-  description: 'Manage your Jumia shop from Telegram.\n\n• Order alerts on Telegram and linked WhatsApp\n• Automatic status and cancellation updates\n• Pending, Ready to Ship, Shipped and other filters\n• Packing, shipping labels, stock and product tools\n• Multiple shops and staff access\n\n20 free order alerts for eligible new vendors.\nThen ₦20/order, ₦500/30 orders or ₦1,000/60 orders. Manual payments only.\n\nIndependent tool, not an official Jumia service. Tap Start to connect or try the demo.',
-  short_description: 'Jumia seller tools: Telegram & WhatsApp order alerts, shipping labels, stock and products. Try 20 free order alerts.'
+  "description": "For Jumia store administration only.\n\n• Telegram & WhatsApp order alerts\n• Automatic status and cancellation updates\n• Order filters, packing and shipping labels\n• Stock, prices and multiple shops\n\n20 free alerts for eligible new vendors. Then ₦20/order, ₦500/30 or ₦1,000/60. Manual payments only.\n\nYou can disconnect your shop in this bot or revoke API access through the Jumia Vendor Center website.\n\nIndependent tool, not an official Jumia service. Tap Start to connect or try the demo.",
+  "short_description": "Jumia store administration only. Order alerts and seller tools. Revoke access in the bot or Jumia Vendor Center."
 };
 async function configureTelegramProfile() {
   const hash=createHash('sha256').update(JSON.stringify(telegramProfile)).digest('hex');
