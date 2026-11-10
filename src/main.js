@@ -1,3 +1,6 @@
+import {serviceHealth, OwnerIncidents} from './reliability.js';
+import {buildRecoveryBundle, restoreRecoveryBundle, sendRecoveryToTelegram} from './recovery-bundle.js';
+import {readFile, writeFile, rm} from 'node:fs/promises';
 import { BulkFulfillment } from './bulk-fulfillment.js';
 import { CancellationAlerts } from './cancellations.js';
 import { TelegramPanels, editFailure } from './telegram-panels.js';
@@ -1311,7 +1314,6 @@ async function processTelegramUpdateBody(incoming) {
           if (callback) await telegram('answerCallbackQuery', { callback_query_id: callback.id, text: 'Please wait a minute before trying again.' }).catch(() => {});
           continue;
         }
-        operations.success('telegram');
         const owner = user === telegramOwner;
         if ((!callback && /^\/vendors(?:@\w+)?$/.test(message.text?.trim() || '')) || callback?.data?.startsWith('tools:vendors')) {
           if (!store.acceptMessage('telegram:' + update.update_id)) continue;
@@ -1826,10 +1828,11 @@ async function deliverOrderNotices() {
 }
 
 const heartbeat = setInterval(() => { if (!store.heartbeat()) { console.error('Lost database lease'); shutdown(1); } }, 30000);
-let stopped = false, timer, running = Promise.resolve();
+let stopped = false, initialized = false, timer, running = Promise.resolve();
+const processStarted=Date.now(),backupInterval=21600000;
 const supervisor = new Supervisor((name,error)=>{operations.fail(name,error);console.error('Background service deferred',name,failureCode(error));});
 async function tick() {
-  const service=(name,work)=>supervisor.add(name,c.pollSeconds*1000,async()=>{await work();operations.success(name);});
+  const service=(name,work)=>supervisor.add(name,c.pollSeconds*1000,async()=>{await work();operations.success(name);},{timeoutMs:900000});
   service('jumia',()=>monitor.scan());service('ownerFeeds',()=>monitor.checkFeeds());service('writeRecovery',recoverWriteFeeds);
   if(telegramEnabled){
     supervisor.add('telegramProfile',300000,configureTelegramProfile);
@@ -1842,7 +1845,8 @@ async function tick() {
     service('stockWatches',scanStockWatches);service('sellerTools',()=>sellerTools.tick());
   }else service('ownerAlerts',async()=>{if(wa.online)await monitor.deliver();});
   service('photos',async()=>{if(wa.online)await deliverOrderPhotos();});
-  supervisor.add('backup',3600000,scheduledBackup);supervisor.add('retention',86400000,()=>store.prune());
+  supervisor.add('reliability',30000,checkReliability,{timeoutMs:300000});
+  supervisor.add('backup',3600000,scheduledBackup,{timeoutMs:300000});supervisor.add('retention',86400000,()=>store.prune());
 }
 const backupDirectory = resolve(process.env.BACKUP_DIR || process.env.DATA_DIR || './data', process.env.BACKUP_DIR ? '.' : 'backups');
 let backupTask;
@@ -1850,24 +1854,39 @@ async function scheduledBackup() {
   if (backupTask) return backupTask;
   const last = store.get('operations:lastBackup');
   const remote=store.get('operations:remoteBackup');
-  if (last?.at > Date.now() - 86400000 && (!process.env.BACKUP_UPLOAD_URL || remote?.at >= last.at)) return;
+  if (last?.at > Date.now() - backupInterval && remote?.verified && remote?.at >= last.at) return;
   // Failure backoff prevents a full disk from causing a backup storm every polling cycle.
   if (store.get('operations:backupRetry') > Date.now()) return;
   backupTask = verifiedBackup(store, backupDirectory).then(async path => {
     operations.success('backup');
-    if(process.env.BACKUP_UPLOAD_URL){await uploadSnapshot(path,store.key,process.env.BACKUP_UPLOAD_URL,fetch,c.signal);store.set('operations:remoteBackup',{at:Date.now(),uploaded:true});operations.success('remoteBackup');}
+    const bundle=await buildRecoveryBundle(path,store.key,resolve('.env'),process.env.APP_RELEASE_SHA||'local');
+    const restored=await restoreRecoveryBundle(bundle,store.key,backupDirectory);
+    await rm(restored.directory,{recursive:true,force:true});
+    store.set('operations:restoreDrill',{at:Date.now(),verified:true,counts:restored.counts});
+    await writeFile(resolve(process.env.DATA_DIR||'./data','recovery-key.txt'),store.key.toString('base64')+'\n',{mode:0o600});
+    await writeFile(path+'.recovery.enc',bundle,{mode:0o600});
+    // Always verify an independently downloadable off-host copy in the owner's existing Telegram account.
+    if(telegramEnabled){const receipt=await sendRecoveryToTelegram(bundle,telegram,telegramToken,telegramOwner);store.set('operations:remoteBackup',{...receipt,at:Date.now()});operations.success('remoteBackup');}
+    else if(process.env.BACKUP_UPLOAD_URL){await uploadSnapshot(path,store.key,process.env.BACKUP_UPLOAD_URL,fetch,c.signal);store.set('operations:remoteBackup',{at:Date.now(),uploaded:true,verified:false});}
+    console.log('Recovery backup:',telegramEnabled?'off-host upload and readback verified':'local only', 'restore drill verified');
   }).catch(error => {
     store.set('operations:backupRetry', Date.now() + 3600000); operations.fail('backup', error);
     console.error('Verified backup failed', failureCode(error));
   }).finally(() => { backupTask = undefined; });
   return backupTask;
 }
+const healthSnapshot=()=>serviceHealth({store,operations,supervisor,wa,monitor,telegramEnabled,initialized,stopped,pollSeconds:c.pollSeconds,backupInterval,started:processStarted});
+const ownerIncidents=new OwnerIncidents(store,{sendTelegram:text=>telegram('sendMessage',{chat_id:telegramOwner,text}),sendWhatsApp:text=>wa.send(text,c.ownerPhone+'@s.whatsapp.net')});
+operations.health=healthSnapshot;
+async function checkReliability(){
+  try{const storage=JSON.parse(await readFile(resolve('.updates/storage-health.json'),'utf8'));if(Date.now()-storage.at<3600000)store.set('operations:storage',storage);}catch{/* No updater storage sample yet. */}
+  const issues=healthSnapshot().issues;
+  try{const event=JSON.parse(await readFile(resolve('.updates/watchdog-event.json'),'utf8'));if(Date.now()-event.at<300000)issues.push({code:'WORKER_STALL_RESTART',count:1});}catch{}
+  await ownerIncidents.tick(issues);
+}
 const server = createServer(operationsHandler({
   operations, token: process.env.OPERATIONS_TOKEN,
-  status: () => ({
-    live: !stopped, whatsapp: wa.online, lastOrderCheck: monitor.health.lastSuccess,
-    ready: !stopped && (!telegramEnabled || (operations.signals.get('telegram')?.lastSuccess > Date.now()-90000 && !operations.signals.get('telegram')?.failures)) && !store.notificationStats().dead && store.operationalBacklog().notices.oldestSeconds<900 && store.operationalBacklog().replies.oldestSeconds<300 && wa.online && monitor.health.lastSuccess && Date.now() - Date.parse(monitor.health.lastSuccess) < Math.max(c.pollSeconds * 4000, 180000) && !monitor.health.lastError
-  })
+  status: () => ({...healthSnapshot(),whatsapp:wa.online,lastOrderCheck:monitor.health.lastSuccess})
 }));
 server.listen(number('PORT', 3000, 1, 65535), process.env.HEALTH_HOST || '127.0.0.1');
 async function shutdown(code = 0) {
@@ -1878,6 +1897,6 @@ async function shutdown(code = 0) {
 }
 process.on('SIGINT', () => shutdown()); process.on('SIGTERM', () => shutdown());
 const telegramTask = telegramEnabled ? pollTelegram() : Promise.resolve();
-await wa.connect(); await tick();
+await wa.connect(); await tick(); initialized=true;
 
 

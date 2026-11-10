@@ -9,6 +9,9 @@ import {
   rm,
   access,
   chmod,
+  lstat,
+  statfs,
+  readdir,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { resolve, dirname, join } from "node:path";
@@ -221,6 +224,37 @@ async function preReleaseBackup(root) {
     source.close();
   }
 }
+const releaseName=/^[a-f0-9]{40}$/;
+export async function directoryBytes(path){let total=0;for(const entry of await readdir(path,{withFileTypes:true})){const p=join(path,entry.name),s=await lstat(p);if(s.isSymbolicLink())continue;total+=s.isDirectory()?await directoryBytes(p):s.size;}return total;}
+export async function pruneReleases(root,{current,previous,keep=3,backupKeep=3,now=Date.now()}={}) {
+  const directory=join(root,'.updates'),protectedNames=new Set([current,previous].filter(Boolean));let entries;
+  try{entries=await readdir(directory);}catch(e){if(e.code==='ENOENT')return {removed:0,bytes:0};throw e;}
+  const releases=[],backups=[];
+  for(const name of entries){const p=join(directory,name),s=await lstat(p);if(s.isSymbolicLink())continue;
+    if(releaseName.test(name)&&s.isDirectory()){
+      try{if((await readFile(join(p,'.ready'),'utf8')).trim()!==name)continue;await access(join(p,'package.json'));await access(join(p,'src/main.js'));}catch{continue;}
+      releases.push({name,path:p,at:s.mtimeMs});
+    }else if(/^pre-release-\d+\.db$/.test(name)&&s.isFile())backups.push({name,path:p,at:Number(name.match(/\d+/)[0])});
+  }
+  releases.sort((a,b)=>b.at-a.at);for(const r of releases){if(protectedNames.size>=keep)break;protectedNames.add(r.name);}
+  backups.sort((a,b)=>b.at-a.at);const victims=[...releases.filter(r=>!protectedNames.has(r.name)),...backups.slice(backupKeep)];let bytes=0;
+  for(const v of victims){bytes+=(await lstat(v.path)).isDirectory()?await directoryBytes(v.path):(await lstat(v.path)).size;await rm(v.path,{recursive:true,force:true});}
+  return {removed:victims.length,bytes};
+}
+export async function storageHealth(root,{limitBytes=10240*1024*1024,reserveBytes=512*1024*1024,measure=directoryBytes,filesystem=statfs}={}) {
+  const used=await measure(root),fs=await filesystem(root),free=Number(fs.bavail)*Number(fs.bsize),quotaFree=limitBytes-used;
+  const available=Math.min(free,quotaFree);return {at:Date.now(),usedBytes:used,limitBytes,availableBytes:available,pressure:used>=limitBytes*.8||available<reserveBytes*2,critical:available<reserveBytes};
+}
+export class WatchdogBudget {
+  constructor({graceMs=120000,cooldownMs=600000,maxPerHour=3,strikes=3}={}){Object.assign(this,{graceMs,cooldownMs,maxPerHour,strikes});this.failures=0;}
+  check({healthy,launchedAt,history=[],now=Date.now()}) {
+    if(healthy||now-launchedAt<this.graceMs){this.failures=0;return false;}
+    this.failures++;const recent=history.filter(t=>now-t<3600000);
+    return this.failures>=this.strikes&&recent.length<this.maxPerHour&&(!recent.length||now-recent.at(-1)>=this.cooldownMs);
+  }
+}
+export async function writeStorageStatus(root,status){const p=join(root,'.updates','storage-health.json');await writeFile(p+'.tmp',JSON.stringify(status),{mode:0o600});await rename(p+'.tmp',p);}
+
 export async function main() {
   const root = dirname(fileURLToPath(import.meta.url));
   process.chdir(root);
@@ -254,7 +288,8 @@ export async function main() {
   let child,
     stopped = false,
     switching = false,
-    timer;
+    timer,watchdogTimer,watching=false,launchedAt=0;
+  const watchdog=new WatchdogBudget();
   const persist = async () => {
     await writeFile(stateFile + ".tmp", JSON.stringify(state), { mode: 0o600 });
     await rename(stateFile + ".tmp", stateFile);
@@ -277,6 +312,7 @@ export async function main() {
     env.APP_RELEASE_SHA = sha || "root";
     // This host has working IPv4 but no IPv6 route. Avoid short family-race
     // attempts dropping Telegram connections before its IPv4 handshake completes.
+    launchedAt=Date.now();
     child = spawn(process.execPath, ["--dns-result-order=ipv4first", "--no-network-family-autoselection", join(releasePath(sha), "src/main.js")], {
       cwd: root,
       env,
@@ -287,7 +323,8 @@ export async function main() {
     const readinessLog = setTimeout(async () => {
       if (child !== launched || launched.exitCode !== null || stopped) return;
       const ready = await candidateReady("http://127.0.0.1:" + Number(process.env.PORT || 3000) + "/readyz", sha || "root");
-      console.log("Startup readiness:", ready ? "READY - Telegram polling, WhatsApp and order scan healthy" : "NOT READY - check service connection errors");
+      console.log("Deployment readiness:", ready ? "READY" : "NOT READY");
+      try{const response=await fetch("http://127.0.0.1:"+Number(process.env.PORT||3000)+"/healthz",{signal:AbortSignal.timeout(3000)});const h=await response.json();console.log('Service health:',h.ok?'HEALTHY':'DEGRADED',...(h.issues||[]).map(i=>i.code));}catch{console.log('Service health: unavailable');}
     }, 45000);
     readinessLog.unref();
   };
@@ -295,6 +332,10 @@ export async function main() {
     if (stopped || switching) return;
     switching = true;
     try {
+      const cleaned=await pruneReleases(root,{current,previous:state.previous});
+      if(cleaned.removed)console.log('Release retention: removed',cleaned.removed,'managed caches; bytes',cleaned.bytes);
+      const storage=await storageHealth(root,{limitBytes:Number(process.env.STORAGE_LIMIT_MB||10240)*1024*1024});
+      await writeStorageStatus(root,storage);
       const commit = await github("/commits/main", token);
       if (
         (commit.sha === current &&
@@ -304,6 +345,7 @@ export async function main() {
         commit.sha === state.failed
       )
         return;
+      if(storage.critical)throw Error('Insufficient reserved disk space for safe update');
       console.log("GitHub change found; preparing", commit.sha.slice(0, 12));
       await stageRelease(root, commit, token);
       if (stopped) return;
@@ -347,8 +389,10 @@ export async function main() {
         state.failed = commit.sha;
         await persist();
         console.error("New release crashed");
-        if (await releaseCompatible(root, releasePath(previous)))
+        if (await releaseCompatible(root, releasePath(previous))) {
+          await waitForLease(root);
           launch(previous);
+        }
         else {
           console.error(
             "Rollback blocked: incompatible or unknown database reader. Restore requires operator reconciliation.",
@@ -360,6 +404,7 @@ export async function main() {
       } else {
         current = commit.sha;
         state.current = current;
+        state.previous = previous;
         state.failed = null;
         await persist();
         console.log("UPDATE COMPLETE:", current.slice(0, 12));
@@ -373,7 +418,7 @@ export async function main() {
   const shutdown = async () => {
     if (stopped) return;
     stopped = true;
-    clearInterval(timer);
+    clearInterval(timer); clearInterval(watchdogTimer);
     await stopChild();
     process.exit(0);
   };
@@ -389,6 +434,21 @@ export async function main() {
   console.log(
     `GitHub automatic updates enabled; checking every ${seconds} seconds.`,
   );
+  watchdogTimer=setInterval(async()=>{
+    if(stopped||switching||watching||!child)return;
+    watching=true;
+    try{
+      let healthy=false;
+      try{const r=await fetch('http://127.0.0.1:'+Number(process.env.PORT||3000)+'/livez',{redirect:'error',signal:AbortSignal.timeout(3000)});healthy=r.ok&&(await r.json()).ok===true;}catch{}
+      if(watchdog.check({healthy,launchedAt,history:state.watchdogRestarts||[]})){
+        console.error('Worker watchdog: stalled process; restarting with write reconciliation');
+        state.watchdogRestarts=[...(state.watchdogRestarts||[]).filter(t=>Date.now()-t<3600000),Date.now()];await persist();
+        await writeFile(join(root,'.updates','watchdog-event.json'),JSON.stringify({at:Date.now(),code:'WORKER_STALL_RESTART'}),{mode:0o600});
+        switching=true;
+        try{await stopChild();await waitForLease(root);launch(current);}finally{switching=false;}
+      }
+    }catch{console.error('Worker watchdog recovery deferred');}finally{watching=false;}
+  },15000);
   await check();
   if (stopped) return;
   timer = setInterval(async () => {
@@ -400,6 +460,7 @@ export async function main() {
       (child.exitCode !== null || child.signalCode)
     ) {
       console.error("Bot exited; restarting last installed release");
+      await waitForLease(root);
       launch(current);
     }
   }, seconds * 1000);

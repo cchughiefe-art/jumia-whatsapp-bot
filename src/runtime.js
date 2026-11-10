@@ -48,20 +48,27 @@ export class Supervisor {
     this.onError = onError;
     this.stopped = false;
   }
-  add(name, interval, work) {
-    const task = { timer: null, running: Promise.resolve() };
+  add(name, interval, work, { timeoutMs = 600000 } = {}) {
+    const task = { timer: null, running: Promise.resolve(), started: 0, finished: 0, stalled: false };
     this.tasks.set(name, task);
     const run = () => {
       if (this.stopped) return;
+      task.started = Date.now(); task.stalled = false;
+      const deadline = setTimeout(() => {
+        task.stalled = true;
+        this.onError(name, Object.assign(new Error('Service deadline exceeded'), {code:'SERVICE_STALLED'}));
+      }, timeoutMs);
       task.running = Promise.resolve()
         .then(work)
         .catch((error) => this.onError(name, error))
         .finally(() => {
+          clearTimeout(deadline); task.finished = Date.now(); task.stalled = false;
           if (!this.stopped) task.timer = setTimeout(run, interval);
         });
     };
     run();
   }
+  snapshot() { return Object.fromEntries([...this.tasks].map(([name,t])=>[name,{started:t.started,finished:t.finished,stalled:t.stalled}])); }
   async stop() {
     this.stopped = true;
     for (const task of this.tasks.values()) clearTimeout(task.timer);
@@ -70,3 +77,4 @@ export class Supervisor {
     );
   }
 }
+

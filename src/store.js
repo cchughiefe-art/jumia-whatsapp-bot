@@ -479,13 +479,18 @@ export class Store {
       this.db.prepare("DELETE FROM telegram_replies WHERE id=?").run(id);
     });
   }
-  replyFailed(id, status) {
-    this.transaction(() => { this.db
-      .prepare(
-        "UPDATE telegram_replies SET attempts=attempts+1,available=?,state=CASE WHEN ?=403 THEN 'dead' ELSE state END WHERE id=?",
-      )
-      .run(Date.now() + 30000, status || 0, id);
-    this.updateAlert('telegram:' + id, status === 403 ? 'dead' : 'pending', Number.isInteger(status) ? 'HTTP_' + status : 'NetworkError'); });
+  replyFailed(id, status, now = Date.now()) {
+    const row=this.db.prepare('SELECT attempts FROM telegram_replies WHERE id=?').get(id);
+    if(!row)return;
+    const attempts=row.attempts+1;
+    // Invalid payload/destination errors cannot heal by resending the same body.
+    const permanent=Number.isInteger(status)&&status>=400&&status<500&&![408,409,425,429].includes(status);
+    const state=permanent||attempts>=12?'dead':'pending';
+    this.transaction(()=>{
+      this.db.prepare('UPDATE telegram_replies SET attempts=?,available=?,state=? WHERE id=?')
+        .run(attempts,now+Math.min(3600000,30000*2**Math.min(attempts-1,7)),state,id);
+      this.updateAlert('telegram:'+id,state,Number.isInteger(status)?'HTTP_'+status:'NetworkError');
+    });
   }
   beginWrite(event) {
     const id = randomBytes(16).toString("hex");

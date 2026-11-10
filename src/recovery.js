@@ -1,3 +1,5 @@
+import {restoreRecoveryBundle} from './recovery-bundle.js';
+import {readFile} from 'node:fs/promises';
 import { unsealSnapshot } from "./backup-transport.js";
 import { backup, DatabaseSync } from "node:sqlite";
 import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -23,6 +25,11 @@ await mkdir(parent, { recursive: true, mode: 0o700 });
 const destination = await mkdtemp(
   join(parent, mode === "backup" ? "jumia-backup-" : "jumia-restored-"),
 );
+if(mode==='restore'&&argument.endsWith('.recovery.enc')){
+  const recovered=await restoreRecoveryBundle(await readFile(resolve(argument)),Buffer.from(key,'base64'),parent);
+  await rm(destination,{recursive:true,force:true});
+  console.log('Verified restore directory: '+recovered.directory);process.exit(0);
+}
 const database = join(destination, "bot.db");
 try {
   const encrypted = mode === "restore" && argument.endsWith(".sealed");

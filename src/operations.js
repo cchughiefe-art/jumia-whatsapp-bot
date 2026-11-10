@@ -37,6 +37,7 @@ export class Operations {
   }
   snapshot() {
     return {
+      health: this.health?.(),
       release: process.env.APP_RELEASE_SHA || "local",
       uptimeSeconds: Math.floor((this.now() - this.started) / 1000),
       dependencies: Object.fromEntries(this.signals),
@@ -111,7 +112,8 @@ export async function verifiedBackup(
     const files = (await readdir(directory))
       .filter((n) => /^bot-\d+-\d+\.db$/.test(n))
       .sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1]));
-    for (const old of files.slice(retain)) await rm(join(directory, old));
+    for (const old of files.slice(retain)) { await rm(join(directory, old)); await rm(join(directory,old+'.recovery.enc'),{force:true}); }
+    await rm(temporary+'-wal',{force:true});await rm(temporary+'-shm',{force:true});
     return final;
   } catch (error) {
     await rm(temporary, { force: true });
@@ -144,10 +146,12 @@ export function operationsHandler({ operations, token, status }) {
       res.writeHead(404);
       return res.end("{}");
     }
-    res.writeHead(state.ready ? 200 : 503);
+    const ok=req.url==="/readyz"?state.ready:(state.healthy??state.ready);
+    res.writeHead(ok ? 200 : 503);
     res.end(
       JSON.stringify({
-        ok: Boolean(state.ready),
+        ok: Boolean(ok),
+        issues: state.issues || [],
         release: process.env.APP_RELEASE_SHA || "local",
         whatsapp: state.whatsapp,
         lastOrderCheck: state.lastOrderCheck,
