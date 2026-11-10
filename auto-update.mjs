@@ -275,12 +275,21 @@ export async function main() {
     const { GITHUB_UPDATE_TOKEN: hidden, ...env } = process.env;
     env.DATA_DIR = resolve(root, env.DATA_DIR || "./data");
     env.APP_RELEASE_SHA = sha || "root";
-    child = spawn(process.execPath, [join(releasePath(sha), "src/main.js")], {
+    // This host has working IPv4 but no IPv6 route. Avoid short family-race
+    // attempts dropping Telegram connections before its IPv4 handshake completes.
+    child = spawn(process.execPath, ["--dns-result-order=ipv4first", "--no-network-family-autoselection", join(releasePath(sha), "src/main.js")], {
       cwd: root,
       env,
       stdio: "inherit",
     });
     child.on("error", () => console.error("Bot process could not start"));
+    const launched = child;
+    const readinessLog = setTimeout(async () => {
+      if (child !== launched || launched.exitCode !== null || stopped) return;
+      const ready = await candidateReady("http://127.0.0.1:" + Number(process.env.PORT || 3000) + "/readyz", sha || "root");
+      console.log("Startup readiness:", ready ? "READY - Telegram polling, WhatsApp and order scan healthy" : "NOT READY - check service connection errors");
+    }, 45000);
+    readinessLog.unref();
   };
   const check = async () => {
     if (stopped || switching) return;
@@ -370,9 +379,10 @@ export async function main() {
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
-  if (!current || (await releaseCompatible(root, releasePath(current))))
+  if (!current || (await releaseCompatible(root, releasePath(current)))) {
+    await waitForLease(root);
     launch(current);
-  else
+  } else
     console.error(
       "Stored release cannot read this database; waiting for a compatible update",
     );
