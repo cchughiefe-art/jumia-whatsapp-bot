@@ -1,3 +1,5 @@
+import {apkRequest,apkDocument,isApkSender,saveApk} from './apk-download.js';
+import {resolve} from 'node:path';
 import makeWASocket, { initAuthCreds, BufferJSON, proto, Browsers, DisconnectReason, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrTerminal from 'qrcode-terminal';
@@ -77,6 +79,33 @@ export class WhatsApp {
     sock.ev.on('messages.upsert', event => {
       if (event.type !== 'notify' || this.closed) return;
       for (const m of event.messages || []) {
+        const textInput=messageText(m),arm=textInput.trim().match(/^!j receive_apk(?:\s+([1-9]\d{7,14}|off))?$/);
+        if(arm&&isOwnerMessage(m,this.config)&&m.key.id){
+          const key=(m.key.remoteJid||'')+':'+m.key.id;
+          this.serial=this.serial.catch(()=>{}).then(async()=>{
+            if(!this.store.acceptMessage(key))return;
+            if(!arm[1])return this.send('Send !j receive_apk INTERNATIONAL_NUMBER to accept one APK from that person for 15 minutes. Use !j receive_apk off to cancel.',m.key.remoteJid);
+            if(arm[1]==='off'){this.store.remove('ownerApkInbox');return this.send('APK receiver cancelled.',m.key.remoteJid);}
+            this.store.set('ownerApkInbox',{phone:arm[1],expires:Date.now()+900000});
+            await this.send('Ready for one APK from '+arm[1]+' for 15 minutes. Ask that person to send the APK document directly to this alert number. It will be saved privately on your server, without installation.',m.key.remoteJid);
+          }).catch(()=>console.error('Owner APK receiver setup failed'));continue;
+        }
+        const incoming=apkDocument(m.message),pending=this.store.get('ownerApkInbox');
+        if(incoming&&isApkSender(m,pending)&&m.key.id){
+          this.serial=this.serial.catch(()=>{}).then(async()=>{
+            if(!isApkSender(m,this.store.get('ownerApkInbox')))return;
+            if(!String(incoming.fileName||'').toLowerCase().endsWith('.apk'))return;
+            if(!this.store.acceptMessage((m.key.remoteJid||'')+':'+m.key.id))return;
+            this.store.remove('ownerApkInbox');await this.receiveApk(incoming);
+          }).catch(()=>console.error('Incoming APK save failed'));continue;
+        }
+        const apk=apkRequest(m.message);
+        if(apk&&isOwnerMessage(m,this.config)&&m.key.id){
+          const key=(m.key.remoteJid||'')+':'+m.key.id;
+          this.serial=this.serial.catch(()=>{}).then(async()=>{if(this.store.acceptMessage(key))await this.receiveApk(apk.document,m.key.remoteJid);}).catch(()=>console.error('Owner APK download reply failed'));
+          continue;
+        }
+        if(apk||arm)continue;
         const text = messageText(m);
         if (!text.startsWith('!j ') && text !== '!j') continue;
         if (!isOwnerMessage(m, this.config) || !m.key.id) continue;
@@ -88,6 +117,17 @@ export class WhatsApp {
         }).catch(() => console.error('WhatsApp command reply failed'));
       }
     });
+  }
+  async receiveApk(document,jid=this.config.ownerPhone+'@s.whatsapp.net') {
+    try {
+      if(!document)throw Error('Forward the APK as a document, then reply to that file with !j save_apk.');
+      await this.send('Downloading APK to the private server folder. It will not be installed or run.',jid);
+      const result=await saveApk(document,resolve(process.env.DATA_DIR||'./data','downloads'));
+      await this.send('APK saved: '+result.filename+'\nSize: '+(result.size/1024/1024).toFixed(2)+' MiB\nSHA-256: '+result.sha256+'\n\nServer file: '+result.path+'\nOpen Nervox Files → data → downloads to download it. File contents have not been checked for safety.',jid);
+    } catch(error) {
+      const hint=/^(APK |Download folder|Attachment |WhatsApp media|Forward the APK)/.test(error.message||'')?String(error.message).slice(0,200)+'\n':'';
+      await this.send(hint+'APK download failed. To receive a fresh file directly from the sender, send !j receive_apk INTERNATIONAL_NUMBER, then ask them to resend the APK document to this alert number. Maximum 120 MiB.',jid);
+    }
   }
   async sendPhoto(url, caption, jid = this.config.ownerPhone + '@s.whatsapp.net') {
     if (!this.online || !this.sock) throw new Error('WhatsApp is offline');
