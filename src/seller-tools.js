@@ -1,3 +1,4 @@
+import { StaffManager } from './staff-manager.js';
 import { verifiedOrder } from './orders.js';
 import { eraseSeller } from './privacy.js';
 import { ProductManager } from './product-manager.js';
@@ -20,6 +21,7 @@ export class SellerTools {
     Object.assign(this, deps); this.catalog = new ProductManager(this); this.flows = new Map(); this.links = new Map(); this.nextCheck = 0; this.feedOffset = 0;
     this.billing = new Billing(this.store, this.owner);
     this.billingUI = new BillingUI(this);
+    this.staffManager = new StaffManager(this);
     this.autoFulfillment = new AutoFulfillment(this);
     if (!this.store.get('serviceBillingMigrated')) {
       this.store.transaction(() => {
@@ -149,7 +151,7 @@ export class SellerTools {
   async settings(user, chat) {
     const shops = await this.shops(user), owns = shops.some(shop => shop.owner === user);
     return this.reply(chat, '⚙️ Settings\n\nManage your connections and preferences.', [
-      ...(owns ? [row('📱 WhatsApp alerts', 'whatsapp'), row('🔔 Summaries and reminders', 'schedule'), row('👥 Staff access', 'staff'), row('📍 Preferred drop-off centre', 'dropoff')] : []),
+      ...(owns ? [row('📱 WhatsApp alerts', 'whatsapp'), row('🔔 Summaries and reminders', 'schedule'), row('👥 Staff access', 'staffAdmin'), row('📍 Preferred drop-off centre', 'dropoff')] : []),
       ...(owns ? [row('📦 Automatic fulfilment', 'autoSetup'), row('💳 Billing and order credits', 'billing'), row('⚠️ Operations needing review', 'review')] : []),
       row('🩺 Connection status', 'health'), row('Privacy and delete account', 'privacy'),
       ...(owns ? [row('🔗 Connect another shop', 'connect'), row('Disconnect a shop', 'disconnect')] : []),
@@ -319,30 +321,33 @@ export class SellerTools {
     return this.reply(chat, labels.filter(entry => entry.selected).length + ' labels selected. Saved PDFs expire after 30 minutes.', [row('Build A4 sheet · two per page', 'labelBuild'), row('Clear saved labels', 'labelClear'), home]);
   }
   async invite(user, chat, value) {
-    const shop = (await this.shops(user)).find(entry => entry.id === value.shopId && entry.owner === user);
-    if (!shop) throw new Error('Only the shop owner can invite staff.');
-    const error = this.staffError(user, shop); if (error) throw new Error(error);
-    const code = token();
-    this.store.set('staffInvite:' + digest(code), { owner: user, shopId: shop.id, role: value.role, expires: Date.now() + 900000 });
-    const bot = await this.telegram('getMe', {}).catch(() => null);
-    const url = /^[A-Za-z0-9_]+$/.test(bot?.username || '') ? 'https://t.me/' + bot.username + '?start=invite_' + code : undefined;
-    return this.reply(chat, shop.name + '\nInvitation for ' + value.role + '\nExpires in 15 minutes and works once.\n\n' + (url || 'Ask the staff member to send /join ' + code), [home]);
+    if (!['viewer','packing'].includes(value.role)) throw new Error('Invalid staff role.');
+    const ids=[...new Set(value.shopIds||[value.shopId])];
+    const owned=await this.shops(user),shops=ids.map(id=>owned.find(entry=>entry.id===id&&entry.owner===user));
+    if(!ids.length||ids.length>50||shops.some(shop=>!shop))throw new Error('Only the shop owner can invite staff.');
+    for(const shop of shops){const error=this.staffError(user,shop);if(error)throw new Error(error);}
+    const code=token();
+    this.store.set('staffInvite:'+digest(code),{owner:user,shopId:ids[0],shopIds:ids,role:value.role,expires:Date.now()+900000});
+    const bot=await this.telegram('getMe',{}).catch(()=>null);
+    const url=/^[A-Za-z0-9_]+$/.test(bot?.username||'')?'https://t.me/'+bot.username+'?start=invite_'+code:undefined;
+    return this.reply(chat,shops.map(shop=>shop.name).join('\n')+'\nInvitation for '+value.role+'\nExpires in 15 minutes and works once. Share it only with your intended staff member.\n\n'+(url||'Ask the staff member to send /join '+code),[row('Manage staff','staffAdmin'),home]);
   }
   async join(user, chat, code) {
-    if (!/^[a-f0-9]{24}$/.test(code)) throw new Error('Invalid invitation.');
-    let shopName;
-    this.store.transaction(() => {
-      const invite = this.store.get('staffInvite:' + digest(code));
-      const shop = invite && this.store.get('sellerShop:' + invite.shopId);
-      if (!invite || invite.expires <= Date.now() || shop?.owner !== invite.owner) throw new Error('The invitation expired or was revoked.');
-      if (user === shop.owner) throw new Error('You already own this shop.');
-      const error = this.staffError(shop.owner, shop, user); if (error) throw new Error(error);
-      this.store.set('sellerShop:' + shop.id, { ...shop, staff: { ...shop.staff, [user]: invite.role } });
-      this.store.set('sellerMembership:' + user, [...new Set([...(this.store.get('sellerMembership:' + user) || []), 'sellerShop:' + shop.id])]);
-      this.store.remove('staffInvite:' + digest(code)); shopName = shop.name;
+    if(!/^[a-f0-9]{24}$/.test(code))throw new Error('Invalid invitation.');
+    let names;
+    this.store.transaction(()=>{
+      const invite=this.store.get('staffInvite:'+digest(code)),ids=invite&&(invite.shopIds||[invite.shopId]);
+      if(!invite||invite.expires<=Date.now()||!['viewer','packing'].includes(invite.role)||!Array.isArray(ids)||!ids.length||ids.length>50)throw new Error('The invitation expired or was revoked.');
+      const shops=[...new Set(ids)].map(id=>this.store.get('sellerShop:'+id));
+      if(shops.some(shop=>!shop||shop.owner!==invite.owner))throw new Error('The invitation expired or was revoked.');
+      if(user===invite.owner)throw new Error('You already own this shop.');
+      for(const shop of shops){const error=this.staffError(shop.owner,shop,user);if(error)throw new Error(error);}
+      for(const shop of shops)this.store.set('sellerShop:'+shop.id,{...shop,staff:{...shop.staff,[user]:invite.role}});
+      this.store.set('sellerMembership:'+user,[...new Set([...(this.store.get('sellerMembership:'+user)||[]),...shops.map(shop=>'sellerShop:'+shop.id)])]);
+      this.store.remove('staffInvite:'+digest(code));names=shops.map(shop=>shop.name).join(', ');
     });
-    this.record(user, undefined, 'Staff invitation accepted', shopName);
-    return this.reply(chat, 'You now have staff access to ' + shopName, [home]);
+    this.record(user,undefined,'Staff invitation accepted',names);
+    return this.reply(chat,'You now have staff access to '+names,[home]);
   }
   async removeStaff(user, chat, value) {
     const shop = (await this.shops(user)).find(entry => entry.id === value.shopId && entry.owner === user);
@@ -525,6 +530,7 @@ export class SellerTools {
       }
       const [, operation, key] = action.split(':');
       if (operation === 'home') await this.menu(user, chat);
+      else if (operation === 'staffAdmin') await this.staffManager.handle(user,chat,key);
       else if (operation === 'settings') await this.settings(user, chat);
       else if (operation === 'alertHistory') await this.alertHistory(user, chat, /^\d{1,5}$/.test(key || '') ? Number(key) : 0);
       else if (operation === 'privacy') {
@@ -535,7 +541,7 @@ export class SellerTools {
         await this.reply(chat,'Confirm deletion of your live bot account and all connected shop access. Jumia products and orders remain on Jumia.',[row('Confirm account deletion','eraseConfirm:'+code),home]);
       } else if (operation === 'eraseConfirm') {
         if(user===this.owner||this.store.consume(user,key).kind!=='eraseAccount')throw Error('Invalid deletion confirmation.');
-        eraseSeller(this.store,user);this.cancel?.(user);this.flows.delete(user);for(const [id,link]of this.links)if(link.user===user)this.links.delete(id);
+        eraseSeller(this.store,user);for(const [id,link]of this.staffManager.links)if(link.user===user)this.staffManager.links.delete(id);this.cancel?.(user);this.flows.delete(user);for(const [id,link]of this.links)if(link.user===user)this.links.delete(id);
         await this.reply(chat,'Your live bot account was deleted. Audit and backup retention still applies. Send /start if you want to connect again.',[home]);
       } else if (operation === 'review') await this.review(user,chat);
       else if (operation === 'reconcile') await this.reconcile(user,chat,key);

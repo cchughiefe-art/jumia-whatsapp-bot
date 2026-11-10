@@ -412,3 +412,47 @@ test('WhatsApp wrong codes retain entry flow and missing codes request a number'
   assert.equal(f.tools.flows.has(user),false);
 });
 
+
+test('one staff invitation assigns multiple selected shops atomically and works only once',async t=>{
+  const f=fixture(t);f.connect(user);f.connect(user,secondShop,'Shop B');
+  await f.tools.invite(user,user,{shopIds:[shopId,secondShop],role:'packing'});
+  const code=f.replies.at(-1).text.match(/invite_([a-f0-9]{24})/)[1];
+  await f.tools.join(other,other,code);
+  assert.equal(f.store.get('sellerShop:'+shopId).staff[other],'packing');assert.equal(f.store.get('sellerShop:'+secondShop).staff[other],'packing');
+  assert.equal(f.store.get('sellerMembership:'+other).length,2);
+  await assert.rejects(f.tools.join('400','400',code),/expired|revoked/);
+  await f.tools.menu(other,other);assert.match(f.replies.at(-1).text,/2 connected shops/);assert.doesNotMatch(f.replies.at(-1).text,/Total order credits/);
+});
+test('multi-shop invitations reject invalid roles and ownership changes without partial access',async t=>{
+  const f=fixture(t);f.connect(user);f.connect(user,secondShop,'Shop B');
+  await assert.rejects(f.tools.invite(user,user,{shopIds:[shopId],role:'owner'}),/Invalid staff role/);
+  await f.tools.invite(user,user,{shopIds:[shopId,secondShop],role:'viewer'});
+  const code=f.replies.at(-1).text.match(/invite_([a-f0-9]{24})/)[1];
+  f.store.set('sellerShop:'+secondShop,{...f.store.get('sellerShop:'+secondShop),owner:'500'});
+  await assert.rejects(f.tools.join(other,other,code),/expired|revoked/);
+  assert.equal(f.store.get('sellerShop:'+shopId).staff?.[other],undefined);assert.equal(f.store.get('sellerMembership:'+other),undefined);
+});
+test('staff assignment changes preserve other owners shops, remove cached labels and reject stale permission edits',async t=>{
+  const f=fixture(t);f.connect(user);f.connect(user,secondShop,'Shop B');
+  const foreign='99999999-9999-9999-9999-999999999999';f.connect('500',foreign,'Foreign shop');
+  for(const id of [shopId,foreign])f.store.set('sellerShop:'+id,{...f.store.get('sellerShop:'+id),staff:{[other]:'packing'}});
+  f.store.set('sellerMembership:'+other,['sellerShop:'+shopId,'sellerShop:'+foreign]);f.store.set('labelSheet:'+other,[{shopId},{shopId:foreign}]);
+  const draft=await f.tools.staffManager.draft(user,other);draft.selected=[secondShop];draft.role='viewer';
+  await f.tools.staffManager.save(user,user,draft);
+  assert.equal(f.store.get('sellerShop:'+shopId).staff[other],undefined);assert.equal(f.store.get('sellerShop:'+secondShop).staff[other],'viewer');assert.equal(f.store.get('sellerShop:'+foreign).staff[other],'packing');
+  assert.deepEqual(f.store.get('sellerMembership:'+other),['sellerShop:'+foreign,'sellerShop:'+secondShop]);assert.deepEqual(f.store.get('labelSheet:'+other),[{shopId:foreign}]);
+  await assert.rejects(f.tools.staffManager.save(user,user,draft),/access changed/);
+  const forged=await f.tools.staffManager.draft(user,other);forged.selected=[foreign];await assert.rejects(f.tools.staffManager.save(user,user,forged),/ownership changed/);
+  const revoked=await f.tools.staffManager.draft(user,other,true);await f.tools.staffManager.save(user,user,revoked);assert.deepEqual(f.store.get('sellerMembership:'+other),['sellerShop:'+foreign]);
+});
+test('staff management UI scopes buttons to owner, previews assignments and supports cancelling pending invites',async t=>{
+  const f=fixture(t);f.connect(user);f.connect(user,secondShop,'Shop B');
+  await f.tools.handle(user,user,'','tools:staffAdmin');const newInvite=button(f,'Invite staff');
+  await f.tools.handle(other,other,'',newInvite);assert.match(f.replies.at(-1).text,/expired/);
+  await f.tools.handle(user,user,'',newInvite);await f.tools.handle(user,user,'',button(f,'Shop A'));await f.tools.handle(user,user,'',button(f,'Packing and Ready'));
+  await f.tools.handle(user,user,'',button(f,'Review assignments'));assert.match(f.replies.at(-1).text,/Review staff access/);
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM kv WHERE k LIKE 'staffInvite:%'").get().n,0);
+  await f.tools.handle(user,user,'',button(f,'Create invitation'));assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM kv WHERE k LIKE 'staffInvite:%'").get().n,1);
+  await f.tools.handle(user,user,'','tools:staffAdmin');await f.tools.handle(user,user,'',button(f,'Pending invitations'));await f.tools.handle(user,user,'',button(f,'Cancel'));
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM kv WHERE k LIKE 'staffInvite:%'").get().n,0);
+});
