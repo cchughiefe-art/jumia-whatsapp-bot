@@ -6,6 +6,7 @@ export const HELP = `Jumia WhatsApp controls
 !j health
 !j orders [STATUS] — last 7 days, up to 10
 !j items ORDER_UUID
+!j labels [SHOP_UUID] — Ready to Ship labels, four per A4 page
 !j product SELLER_SKU — exact SKU
 !j stock SELLER_SKU QUANTITY
 !j price — unavailable until the feed currency contract is verified

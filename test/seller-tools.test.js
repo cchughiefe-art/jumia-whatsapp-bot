@@ -52,6 +52,44 @@ async function sampleLabel() {
   return Buffer.from(await pdf.save()).toString('base64');
 }
 
+test('ready-label menu exports A4 PDFs with account and destination checks', async t => {
+  const f = fixture(t); f.connect(user);
+  const orderId = '55555555-5555-5555-5555-555555555555', label = await sampleLabel();
+  f.api.orders = async function* () { yield [{ id: orderId, shopId, status: 'READY_TO_SHIP' }]; };
+  f.api.items = async () => ({ items: [{ id: variantId, shopId, status: 'READY_TO_SHIP', trackingNumber: 'PACK1' }] });
+  f.api.request = async () => ({ success: { labels: [{ trackingNumber: 'PACK1', label }] } });
+  await f.tools.handle(user, user, '/labels');
+  const action = button(f, 'A4 PDF');
+  await f.tools.handle(other, other, '', action); assert.equal(f.network.filter(x => x.method === 'sendDocument').length, 0);
+  await f.tools.handle(user, user, '', action);
+  const sent = f.network.find(x => x.method === 'sendDocument'); assert.ok(sent);
+  assert.equal((await PDFDocument.load(await sent.body.get('document').arrayBuffer())).getPageCount(), 1);
+  const documents = []; f.tools.wa.sendDocument = async (...args) => documents.push(args);
+  await assert.rejects(f.tools.readyLabels(user, user, shopId, 'whatsapp'), /Link WhatsApp/);
+  f.store.set('sellerAlert:account:' + user, { jid: '2348000000000@s.whatsapp.net' });
+  await f.tools.readyLabels(user, user, shopId, 'whatsapp'); assert.equal(documents[0][3], '2348000000000@s.whatsapp.net');
+  const original = f.store.get('sellerShop:' + shopId);
+  f.store.set('sellerShop:' + shopId, { ...original, staff: { [other]: 'packing' } }); f.store.set('sellerMembership:' + other, ['sellerShop:' + shopId]);
+  await assert.rejects(f.tools.readyLabels(other, other, shopId, 'whatsapp'), /Only the owner/);
+  await f.tools.readyLabels(other, other, shopId);
+  f.store.set('sellerShop:' + shopId, { ...original, staff: { [other]: 'viewer' } });
+  await assert.rejects(f.tools.readyLabels(other, other, shopId), /Only the owner or packing/);
+});
+
+test('ready export stops destination changes and releases the busy guard after failure', async t => {
+  const f = fixture(t); f.connect(user); const documents = [], label = await sampleLabel();
+  f.store.set('sellerAlert:account:' + user, { jid: '2348000000000@s.whatsapp.net' });
+  f.tools.wa.sendDocument = async (...args) => documents.push(args);
+  f.api.orders = async function* () { yield [{ id: feedId, shopId }]; };
+  f.api.items = async () => ({ items: [{ id: variantId, shopId, status: 'READY_TO_SHIP', trackingNumber: 'PACK1' }] });
+  f.api.request = async () => {
+    f.store.set('sellerAlert:account:' + user, { jid: '2348111111111@s.whatsapp.net' });
+    return { success: { labels: [{ trackingNumber: 'PACK1', label }] } };
+  };
+  await assert.rejects(f.tools.readyLabels(user, user, shopId, 'whatsapp'), /connection changed/);
+  assert.equal(documents.length, 0); assert.equal(f.tools.readyLabelJobs.size, 0);
+});
+
 test('new sellers see guided setup and demo without any Jumia calls', async t => {
   const f = fixture(t); let calls = 0; f.tools.getApi = () => { calls++; throw Error('real API'); };
   assert.equal(await f.tools.handle(user, user, '/start'), true);

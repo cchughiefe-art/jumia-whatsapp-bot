@@ -4,6 +4,7 @@ import { eraseSeller } from './privacy.js';
 import { ProductManager } from './product-manager.js';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { arrangeLabels } from './label-layouts.js';
+import { readyLabelSheet } from './ready-labels.js';
 import { apiDate } from './jumia.js';
 import { Billing, freeTrialOrders } from './billing.js';
 import { BillingUI } from './billing-ui.js';
@@ -19,6 +20,7 @@ const community = { name: 'Community', shops: 50, staff: 20, days: 0, price: 0 }
 export class SellerTools {
   constructor(deps) {
     Object.assign(this, deps); this.catalog = new ProductManager(this); this.flows = new Map(); this.links = new Map(); this.nextCheck = 0; this.feedOffset = 0;
+    this.readyLabelJobs = new Set();
     this.billing = new Billing(this.store, this.owner);
     this.billingUI = new BillingUI(this);
     this.staffManager = new StaffManager(this);
@@ -301,8 +303,43 @@ export class SellerTools {
     body.set('document', new Blob([bytes], { type: 'application/pdf' }), name);
     return this.telegram('sendDocument', body);
   }
+  async readyLabels(user, chat, shopId, channel = 'telegram') {
+    if (!['telegram', 'whatsapp'].includes(channel)) throw Error('Unknown label destination.');
+    const access = async () => {
+      const shop = (await this.shops(user)).find(shop => shop.id === shopId);
+      if (!shop || (shop.owner !== user && shop.staff?.[user] !== 'packing')) throw Error('Only the owner or packing staff can download this shop’s labels.');
+      if (channel === 'whatsapp' && shop.owner !== user) throw Error('Only the owner can send labels to their linked WhatsApp.');
+      return shop;
+    };
+    const destination = () => this.store.get('sellerAlert:account:' + user)?.jid || (user === this.owner && this.config.ownerPhone ? this.config.ownerPhone + '@s.whatsapp.net' : undefined);
+    const shop = await access(), jid = channel === 'whatsapp' ? destination() : undefined;
+    if (channel === 'whatsapp' && (!jid || !this.wa?.online)) throw Error('Link WhatsApp in Settings and wait for it to connect before sending labels.');
+    const key = user + ':' + shopId;
+    if (this.readyLabelJobs.has(key)) throw Error('The A4 labels for this shop are already being prepared.');
+    this.readyLabelJobs.add(key);
+    try {
+      if (channel === 'telegram') await this.reply(chat, shop.name + '\nCollecting all Ready to Ship package labels…', [home]);
+      const sheet = await readyLabelSheet(this.getApi(shop, user), shop.id, { authorize: access });
+      await access();
+      if (!sheet.labels) {
+        const text = shop.name + '\nNo Ready to Ship labels found.';
+        if (channel === 'telegram') await this.reply(chat, text, [home]);
+        return text;
+      }
+      const name = 'jumia-ready-labels-' + shop.id + '-a4.pdf';
+      const summary = shop.name + '\n' + sheet.orders + ' orders · ' + sheet.labels + ' package labels · ' + sheet.pages + ' A4 page' + (sheet.pages === 1 ? '' : 's') + '\nUp to four labels per page. Print on A4 at 100% / Actual size.';
+      if (channel === 'whatsapp') {
+        if (destination() !== jid || !this.wa.online) throw Error('WhatsApp connection changed. Request the labels again.');
+        await this.wa.sendDocument(sheet.pdf, name, summary, jid);
+      } else await this.sendPdf(chat, sheet.pdf, name);
+      this.record(user, shop.id, 'Ready to Ship A4 labels sent', sheet.labels + ' labels via ' + channel);
+      if (channel === 'telegram') await this.reply(chat, summary, [row('Shipping labels', 'labels'), home]);
+      return summary;
+    } finally { this.readyLabelJobs.delete(key); }
+  }
   async labelAction(user, chat, action, id) {
-    const allowed = new Set((await this.shops(user)).map(shop=>shop.id));
+    const shops = await this.shops(user);
+    const allowed = new Set(shops.map(shop=>shop.id));
     const labels = (this.store.get('labelSheet:' + user) || []).filter(entry => entry.expires > Date.now() && allowed.has(entry.shopId));
     this.store.set('labelSheet:' + user, labels);
     if (action === 'labelClear') { this.store.remove('labelSheet:' + user); return this.reply(chat, 'Label sheet cleared.', [home]); }
@@ -318,7 +355,11 @@ export class SellerTools {
       if (action === 'labelCenter') return this.sendPdf(chat, await arrangeLabels([label.pdf], 'center'), 'jumia-label-centred-a4.pdf');
       label.selected = true; this.store.set('labelSheet:' + user, labels);
     }
-    return this.reply(chat, labels.filter(entry => entry.selected).length + ' labels selected. Saved PDFs expire after 30 minutes.', [row('Build A4 sheet · two per page', 'labelBuild'), row('Clear saved labels', 'labelClear'), home]);
+    const ready = shops.filter(shop => shop.owner === user || shop.staff?.[user] === 'packing');
+    return this.reply(chat, 'Ready to Ship → A4 PDF\nChoose a shop to collect all its current labels automatically. Up to four labels per page.\n\n' + labels.filter(entry => entry.selected).length + ' manual labels selected. Saved PDFs expire after 30 minutes.', [
+      ...ready.flatMap(shop => [this.choice(user, 'readyLabels', { shopId: shop.id }, 'A4 PDF · ' + shop.name),
+        ...(shop.owner === user ? [this.choice(user, 'readyLabelsWa', { shopId: shop.id }, 'A4 to WhatsApp · ' + shop.name)] : [])]),
+      row('Build manual sheet · two per page', 'labelBuild'), row('Clear saved labels', 'labelClear'), home]);
   }
   async invite(user, chat, value) {
     if (!['viewer','packing'].includes(value.role)) throw new Error('Invalid staff role.');
@@ -474,7 +515,7 @@ export class SellerTools {
     if((action&&!action.startsWith('tools:catalog'))||['/start','/menu','/cancel','/tools'].includes(input))this.catalog.cancelLookup(user);
     const join = input.match(/^\/(?:join\s+|start\s+invite_)([a-f0-9]{24})$/);
     const toolAction = action.startsWith('tools:');
-    const command = input.match(/^\/(digest|remind|plan_set|default_plan|grant_plan|reply_ticket|close_ticket|billing|billing_bank)(?:\s+(.*))?$/s);
+    const command = input.match(/^\/(labels|digest|remind|plan_set|default_plan|grant_plan|reply_ticket|close_ticket|billing|billing_bank)(?:\s+(.*))?$/s);
     if (action && !toolAction) this.flows.delete(user);
     if(action||input.startsWith('/'))this.store.remove('billingReceiptFlow:'+user);
     if(!action&&!input.startsWith('/')&&!this.flows.has(user)){
@@ -495,7 +536,11 @@ export class SellerTools {
       if(await this.billingUI.handle(user,chat,input,action,message))return true;
       if (join) { await this.join(user, chat, join[1]); return true; }
       if (newStart || dashboardNav) { if(input==='/cancel')this.cancel?.(user);await this.menu(user, chat); return true; }
-      if (command) { await this.command(user, chat, command[1], command[2] || ''); return true; }
+      if (command) {
+        if (command[1] === 'labels') await this.labelAction(user, chat, 'labels');
+        else await this.command(user, chat, command[1], command[2] || '');
+        return true;
+      }
       if (input === '/tools') { await this.menu(user, chat); return true; }
       if (!toolAction && !action && flow) {
         if (!input.trim()) { await this.reply(chat, 'This step needs a text reply. Use the buttons to leave this form or send the requested value.', [home]); return true; }
@@ -596,6 +641,8 @@ export class SellerTools {
           const shop = (await this.shops(user)).find(shop => shop.id === value && (!['staff', 'disconnect', 'dropoff'].includes(operation) || shop.owner === user));
           if (!shop) throw new Error('This shop is not available to your account.');
           await this.openShop(user, chat, operation, shop);
+        } else if (operation === 'readyLabels' || operation === 'readyLabelsWa') {
+          await this.readyLabels(user, chat, value.shopId, operation === 'readyLabelsWa' ? 'whatsapp' : 'telegram');
         } else if (operation === 'resolveOperation') {
           const record=this.store.db.prepare('SELECT body FROM write_operations WHERE id=?').get(value.id);
           const event=record&&JSON.parse(this.store.unseal(record.body));

@@ -1726,7 +1726,17 @@ async function sendWhatsAppNotice(text) {
 }
 
 let commands;
-const wa = new WhatsApp(c, store, (owner, text) => commands.handle(owner, text));
+const wa = new WhatsApp(c, store, async (owner, text) => {
+  const parts = text.trim().split(/\s+/);
+  if (parts[0] === '!j' && parts[1] === 'labels') {
+    if (!telegramOwner) throw Error('Set up the seller dashboard before exporting labels.');
+    const shops = (await sellerTools.shops(telegramOwner)).filter(shop => shop.owner === telegramOwner);
+    const shop = parts.length === 2 && shops.length === 1 ? shops[0] : parts.length === 3 ? shops.find(shop => shop.id === parts[2].toLowerCase()) : undefined;
+    if (!shop) return 'Use !j labels SHOP_UUID. Your shops:\n' + (shops.map(shop => shop.name + ' · ' + shop.id).join('\n') || 'No connected shops.');
+    return sellerTools.readyLabels(telegramOwner, telegramOwner, shop.id, 'whatsapp');
+  }
+  return commands.handle(owner, text);
+});
 const monitor = new Monitor(api, store, c, sendWhatsAppNotice);
 commands = new Commands(api, store, c, monitor);
 const sellerTools = new SellerTools({
